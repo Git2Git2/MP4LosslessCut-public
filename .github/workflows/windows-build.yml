@@ -41,7 +41,7 @@ jobs:
             if ([string]::IsNullOrWhiteSpace($before) -or $before -match '^0+$') {
               $changed = $true
             } else {
-              git diff --quiet $before $env:GITHUB_SHA -- CMakeLists.txt vcpkg.json vcpkg-configuration.json triplets .github/workflows/windows-build.yml
+              git diff --quiet $before $env:GITHUB_SHA -- CMakeLists.txt vcpkg.json vcpkg-configuration.json triplets patches .github/workflows/windows-build.yml
               $gitDiffExit = $LASTEXITCODE
               $changed = ($gitDiffExit -eq 1)
               if ($gitDiffExit -gt 1) { throw 'Could not determine whether FFmpeg build inputs changed.' }
@@ -55,6 +55,15 @@ jobs:
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgGitCommitId: '383f2d8161f32597e5f61ee3685283cefd5d48cd'
+
+      - name: Apply project FFmpeg build patch
+        shell: pwsh
+        run: |
+          $patch = Join-Path $env:GITHUB_WORKSPACE "patches/ffmpeg-disable-encoders.patch"
+          git -C $env:VCPKG_ROOT apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw "FFmpeg encoder-disable patch does not match the pinned vcpkg port." }
+          git -C $env:VCPKG_ROOT apply $patch
+          if ($LASTEXITCODE -ne 0) { throw "Could not apply the FFmpeg encoder-disable patch." }
 
       - name: Configure CMake
         shell: pwsh
@@ -126,7 +135,10 @@ jobs:
         run: |
           $sourceDir = "dist/licenses/ffmpeg-source"
           $patchDir = Join-Path $sourceDir "vcpkg-patches"
+          $projectPatchDir = Join-Path $sourceDir "project-patches"
           New-Item -ItemType Directory -Force -Path $patchDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $projectPatchDir | Out-Null
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE "patches/ffmpeg-disable-encoders.patch") $projectPatchDir
 
           $sourceUrl = "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n9.1.tar.gz"
           $sourceArchive = Join-Path $env:RUNNER_TEMP "ffmpeg-n9.1-source.tar.gz"
@@ -183,12 +195,16 @@ jobs:
 
           $verificationText = (Get-Content -LiteralPath $configLog -Raw) +
             (Get-Content -LiteralPath $buildScript -Raw) +
-            (Get-Content -LiteralPath $buildLog.FullName -Raw)
+            (Get-Content -LiteralPath $buildLog.FullName -Raw) +
+            (Get-Content -LiteralPath (Join-Path $vcpkgFfmpegPort "portfile.cmake") -Raw)
           if ($verificationText -match '(?i)--enable-gpl|--enable-nonfree|--enable-version3') {
             throw "The FFmpeg build materials contain a GPL, nonfree, or LGPLv3-enabling option."
           }
           if ($verificationText -notmatch '(?i)--enable-shared' -or $verificationText -notmatch '(?i)--disable-static') {
             throw "The FFmpeg configure/build materials do not confirm shared-library-only output."
+          }
+          if ($verificationText -notmatch '(?i)--disable-encoders') {
+            throw "The FFmpeg build materials do not confirm that all encoders are disabled."
           }
 
           $copyright = "build/vcpkg_installed/x64-windows-staticcrt/share/ffmpeg/copyright"
@@ -206,6 +222,7 @@ jobs:
           $patchFiles | Sort-Object Name | ForEach-Object {
             Add-Content -LiteralPath (Join-Path $sourceDir "changes.diff") -Value (Get-Content -LiteralPath $_.FullName -Raw)
           }
+          Add-Content -LiteralPath (Join-Path $sourceDir "changes.diff") -Value (Get-Content -LiteralPath (Join-Path $projectPatchDir "ffmpeg-disable-encoders.patch") -Raw)
 
           @"
           FFmpeg version: 9.1 (upstream tag n9.1)
@@ -215,6 +232,7 @@ jobs:
           Target: x64-windows-staticcrt
           Linkage: shared DLLs; static MSVC runtime
           Enabled FFmpeg components: avcodec, avformat, swresample
+          FFmpeg encoders: disabled (--disable-encoders)
           GPL / nonfree / version3 options: not enabled (verified against build log)
           Source archive, vcpkg port recipe, build script, applied patch set, generated configure log, and build output log are included alongside the application.
           "@ | Set-Content -LiteralPath (Join-Path $sourceDir "FFmpeg-BUILD-INFO.txt") -Encoding utf8
@@ -224,7 +242,7 @@ jobs:
           $sourceCheck = Join-Path $env:RUNNER_TEMP 'ffmpeg-source-package-check'
           if (Test-Path $sourceCheck) { Remove-Item $sourceCheck -Recurse -Force }
           Expand-Archive -LiteralPath 'dist/MP4LosslessCut-ffmpeg-source.zip' -DestinationPath $sourceCheck
-          foreach ($required in @('ffmpeg-n9.1-source.tar.gz','FFmpeg-COPYING.txt','FFmpeg-BUILD-INFO.txt','ffmpeg-config.log','changes.diff')) {
+          foreach ($required in @('ffmpeg-n9.1-source.tar.gz','FFmpeg-COPYING.txt','FFmpeg-BUILD-INFO.txt','ffmpeg-config.log','changes.diff','project-patches/ffmpeg-disable-encoders.patch')) {
             if (-not (Test-Path -LiteralPath (Join-Path $sourceCheck $required) -PathType Leaf)) { throw "Required FFmpeg source package file is missing: $required" }
           }
           Write-Host "FFmpeg source ZIP size: $((Get-Item 'dist/MP4LosslessCut-ffmpeg-source.zip').Length) bytes"
@@ -246,6 +264,7 @@ jobs:
           MSVCRuntime=Static
           FFmpeg=9.1
           FFmpegFeatures=avcodec,avformat,swresample
+           FFmpegEncoders=Disabled
           FFmpegTriplet=x64-windows-staticcrt
           VcpkgBaseline=383f2d8161f32597e5f61ee3685283cefd5d48cd
           "@ | Set-Content -Path "dist/build-info.txt" -Encoding utf8
@@ -254,7 +273,7 @@ jobs:
           This software uses libraries from the FFmpeg project under the GNU Lesser General Public License (LGPL) version 2.1 or later.
           FFmpeg project: https://ffmpeg.org/
           The FFmpeg libraries are dynamically linked DLLs and may be replaced independently.
-          The corresponding FFmpeg n9.1 source archive, license text, vcpkg patches, and build materials are supplied separately in MP4LosslessCut-ffmpeg-source.zip.
+          The corresponding FFmpeg n9.1 source archive, license text, vcpkg patches, project encoder-disable patch, and build materials are supplied separately in MP4LosslessCut-ffmpeg-source.zip.
           See that companion archive and FFmpeg-COPYING.txt for license terms and corresponding source.
           "@ | Set-Content -LiteralPath "dist/THIRD-PARTY-NOTICES.txt" -Encoding utf8
 
