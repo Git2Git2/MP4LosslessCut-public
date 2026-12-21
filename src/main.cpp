@@ -1369,6 +1369,10 @@ namespace
                     g_seekPreviewPendingCommit = true;
                     RequestSeekPreviewAtCurrentPosition(true);
                 }
+                // The custom timeline is painted as one surface. Native trackbar
+                // thumb invalidation only covers the new thumb rectangle, which
+                // can leave the old custom playhead visible as an afterimage.
+                InvalidateRect(g_seekBar, nullptr, FALSE);
                 return 0;
             }
             break;
