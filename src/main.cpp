@@ -243,6 +243,12 @@ namespace
 
     double CurrentPlaybackPositionSeconds()
     {
+        // While paused or previewing a seek, the audio clock remains active
+        // but frozen at its pre-pause position. The displayed video position
+        // is authoritative until playback is actively advancing again.
+        if (!g_playbackActive || g_playbackPaused || g_seekPreviewActive)
+            return g_playback.PositionSeconds();
+
         const auto* audioActive = g_audioPlayback.ClockActiveSource();
         if (audioActive && audioActive->load())
             return g_audioPlayback.ClockSource()->load();
