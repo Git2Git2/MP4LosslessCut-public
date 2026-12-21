@@ -231,7 +231,6 @@ bool VideoRenderer::Initialize(HWND window, std::wstring& error)
 
 bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
 {
-    RendererDiagnostic(L"SetFrame entered");
     if (!impl_->initialized || frame.width <= 0 || frame.height <= 0 ||
         frame.y.size() != static_cast<size_t>(frame.width) * frame.height ||
         frame.u.size() != static_cast<size_t>((frame.width + 1) / 2) * ((frame.height + 1) / 2) ||
@@ -240,7 +239,6 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
         return false;
     }
 
-    RendererDiagnostic(L"frame validation passed");
     const UINT cw = static_cast<UINT>((frame.width + 1) / 2);
     const UINT ch = static_cast<UINT>((frame.height + 1) / 2);
     const UINT dims[3][2] = {
@@ -252,11 +250,8 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
         !impl_->yTexture || !impl_->uTexture || !impl_->vTexture) {
         impl_->yView.Reset(); impl_->uView.Reset(); impl_->vView.Reset();
         impl_->yTexture.Reset(); impl_->uTexture.Reset(); impl_->vTexture.Reset();
-        // Select renderer-owned COM members directly; avoid arrays of
-        // ComPtr pointers while diagnosing unexpected reference loss.
-        RendererDiagnostic(L"creating plane textures");
-        for (int i = 0; i < 3; ++i) {
-            RendererDiagnostic(i == 0 ? L"creating Y texture" : (i == 1 ? L"creating U texture" : L"creating V texture"));
+        // Keep the three texture COM references in renderer-owned members.
+            for (int i = 0; i < 3; ++i) {
             D3D11_TEXTURE2D_DESC desc{};
             desc.Width = dims[i][0]; desc.Height = dims[i][1];
             desc.MipLevels = 1; desc.ArraySize = 1;
@@ -271,12 +266,6 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
             ComPtr<ID3D11Texture2D> createdTexture;
             const HRESULT textureHr = impl_->device->CreateTexture2D(
                 &desc, nullptr, createdTexture.GetAddressOf());
-            wchar_t createDetail[256]{};
-            swprintf_s(createDetail, _countof(createDetail),
-                L"CREATE %s texture: hr=0x%08lX result=%p",
-                i == 0 ? L"Y" : (i == 1 ? L"U" : L"V"),
-                static_cast<unsigned long>(textureHr), createdTexture.Get());
-            RendererDiagnostic(createDetail);
             if (FAILED(textureHr) || !createdTexture) {
                 error = L"D3D11映像テクスチャを作成できません。";
                 return false;
@@ -285,11 +274,6 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
             ComPtr<ID3D11ShaderResourceView> createdView;
             const HRESULT viewHr = impl_->device->CreateShaderResourceView(
                 createdTexture.Get(), nullptr, createdView.GetAddressOf());
-            swprintf_s(createDetail, _countof(createDetail),
-                L"CREATE %s view: hr=0x%08lX result=%p",
-                i == 0 ? L"Y" : (i == 1 ? L"U" : L"V"),
-                static_cast<unsigned long>(viewHr), createdView.Get());
-            RendererDiagnostic(createDetail);
             if (FAILED(viewHr) || !createdView) {
                 error = L"D3D11映像テクスチャ表示用ビューを作成できません。";
                 return false;
@@ -303,63 +287,18 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
                 (i == 0) ? impl_->yView : (i == 1) ? impl_->uView : impl_->vView;
             textureSlot = createdTexture;
             viewSlot = createdView;
-            swprintf_s(createDetail, _countof(createDetail),
-                L"STORE %s: texture=%p view=%p",
-                i == 0 ? L"Y" : (i == 1 ? L"U" : L"V"),
-                textureSlot.Get(), viewSlot.Get());
-            RendererDiagnostic(createDetail);
             if (!textureSlot.Get() || !viewSlot.Get()) {
-                RendererDiagnostic(L"ERROR: D3D11 member ComPtr remained null after copy assignment");
                 error = L"D3D11映像テクスチャを保持できません。";
                 return false;
             }
         }
-        RendererDiagnostic(L"all plane textures created");
-        wchar_t memberState[512]{};
-        swprintf_s(memberState, _countof(memberState),
-            L"MEMBERS before dimensions: impl=%p yMember=%p y=%p uMember=%p u=%p vMember=%p v=%p",
-            impl_.get(), &impl_->yTexture, impl_->yTexture.Get(),
-            &impl_->uTexture, impl_->uTexture.Get(),
-            &impl_->vTexture, impl_->vTexture.Get());
-        RendererDiagnostic(memberState);
-        impl_->frameWidth = frame.width;
+            impl_->frameWidth = frame.width;
         impl_->frameHeight = frame.height;
-        swprintf_s(memberState, _countof(memberState),
-            L"MEMBERS after dimensions: impl=%p yMember=%p y=%p uMember=%p u=%p vMember=%p v=%p",
-            impl_.get(), &impl_->yTexture, impl_->yTexture.Get(),
-            &impl_->uTexture, impl_->uTexture.Get(),
-            &impl_->vTexture, impl_->vTexture.Get());
-        RendererDiagnostic(memberState);
     }
 
-    wchar_t memberState[512]{};
-    swprintf_s(memberState, _countof(memberState),
-        L"TRACE A before plane arrays: impl=%p y=%p u=%p v=%p",
-        impl_.get(), impl_->yTexture.Get(), impl_->uTexture.Get(), impl_->vTexture.Get());
-    RendererDiagnostic(memberState);
     const std::vector<uint8_t>* planes[3] = { &frame.y, &frame.u, &frame.v };
-    swprintf_s(memberState, _countof(memberState),
-        L"TRACE B after plane array: impl=%p y=%p u=%p v=%p",
-        impl_.get(), impl_->yTexture.Get(), impl_->uTexture.Get(), impl_->vTexture.Get());
-    RendererDiagnostic(memberState);
     // Resolve the texture directly in the upload loop; no pointer array.
-    swprintf_s(memberState, _countof(memberState),
-        L"TRACE C after texture array: impl=%p y=%p u=%p v=%p",
-        impl_.get(), impl_->yTexture.Get(), impl_->uTexture.Get(), impl_->vTexture.Get());
-    RendererDiagnostic(memberState);
-    RendererDiagnostic(L"starting plane uploads with guarded UpdateSubresource");
-    swprintf_s(memberState, _countof(memberState),
-        L"TRACE D after upload-start log: impl=%p y=%p u=%p v=%p",
-        impl_.get(), impl_->yTexture.Get(), impl_->uTexture.Get(), impl_->vTexture.Get());
-    RendererDiagnostic(memberState);
-    swprintf_s(memberState, _countof(memberState),
-        L"TRACE E final: impl=%p yMember=%p y=%p uMember=%p u=%p vMember=%p v=%p",
-        impl_.get(), &impl_->yTexture, impl_->yTexture.Get(),
-        &impl_->uTexture, impl_->uTexture.Get(),
-        &impl_->vTexture, impl_->vTexture.Get());
-    RendererDiagnostic(memberState);
     if (!impl_->context || !impl_->device) {
-        RendererDiagnostic(L"ERROR: D3D11 context or device is null");
         error = L"D3D11描画コンテキストが利用できません。";
         return false;
     }
@@ -372,31 +311,17 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
         const bool planeSlotValid = planes[i] != nullptr;
         const size_t planeSize = planeSlotValid ? planes[i]->size() : 0;
         const bool planeDataValid = planeSlotValid && planeSize != 0;
-        wchar_t validation[512]{};
-        swprintf_s(validation, _countof(validation),
-            L"VALIDATE %s: texture=%u planeSlot=%u planeSize=%zu frameY=%zu frameU=%zu frameV=%zu",
-            planeName, textureValid ? 1u : 0u, planeSlotValid ? 1u : 0u, planeSize,
-            frame.y.size(), frame.u.size(), frame.v.size());
-        RendererDiagnostic(validation);
         if (!textureValid || !planeSlotValid || !planeDataValid) {
-            RendererDiagnostic(L"ERROR: detailed texture/plane validation failed");
-            error = L"D3D11テクスチャまたは映像プレーンの状態が不正です。詳細は診断ログを確認してください。";
+                error = L"D3D11テクスチャまたは映像プレーンの状態が不正です。
             return false;
         }
         const UINT rowBytes = dims[i][0];
         const size_t expectedBytes = static_cast<size_t>(rowBytes) * dims[i][1];
         if (planes[i]->size() != expectedBytes) {
-            RendererDiagnostic(L"ERROR: source plane size does not match texture dimensions");
-            error = L"映像データのサイズがテクスチャと一致しません。";
+                error = L"映像データのサイズがテクスチャと一致しません。";
             return false;
         }
         wchar_t detail[512]{};
-        swprintf_s(detail, _countof(detail),
-            L"upload %s: context=%p device=%p texture=%p data=%p width=%u height=%u rowPitch=%u bytes=%zu",
-            planeName, impl_->context.Get(), impl_->device.Get(), texture,
-            planes[i]->data(), dims[i][0], dims[i][1], rowBytes, planes[i]->size());
-        RendererDiagnostic(detail);
-
         const DWORD exceptionCode = TryUpdateSubresource(
             impl_->context.Get(), texture, planes[i]->data(), rowBytes, 0);
         if (exceptionCode != ERROR_SUCCESS) {
@@ -407,15 +332,11 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
             error = L"D3D11への映像データ転送中に内部エラーが発生しました。";
             return false;
         }
-        RendererDiagnostic(i == 0 ? L"Y update complete" : (i == 1 ? L"U update complete" : L"V update complete"));
     }
 
-    RendererDiagnostic(L"updating color constants");
     float flags[4] = { frame.fullRange ? 1.0f : 0.0f, frame.bt709 ? 1.0f : 0.0f, 0, 0 };
     impl_->context->UpdateSubresource(impl_->colorBuffer.Get(), 0, nullptr, flags, 0, 0);
-    RendererDiagnostic(L"calling Render");
     Render();
-    RendererDiagnostic(L"Render returned");
     return true;
 }
 
