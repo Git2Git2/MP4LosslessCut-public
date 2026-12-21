@@ -59,11 +59,17 @@ jobs:
       - name: Apply project FFmpeg build patch
         shell: pwsh
         run: |
-          $patch = Join-Path $env:GITHUB_WORKSPACE "patches/ffmpeg-disable-encoders.patch"
-          git -C $env:VCPKG_ROOT apply --check $patch
-          if ($LASTEXITCODE -ne 0) { throw "FFmpeg encoder-disable patch does not match the pinned vcpkg port." }
-          git -C $env:VCPKG_ROOT apply $patch
-          if ($LASTEXITCODE -ne 0) { throw "Could not apply the FFmpeg encoder-disable patch." }
+          $portfile = Join-Path $env:VCPKG_ROOT "ports/ffmpeg/portfile.cmake"
+          $portText = [System.IO.File]::ReadAllText($portfile)
+          $needle = 'set(OPTIONS "--enable-pic --disable-doc --enable-runtime-cpudetect --disable-autodetect")'
+          if ($portText.Contains("--disable-encoders")) { throw "FFmpeg encoder-disable option was already applied unexpectedly." }
+          if (-not $portText.Contains($needle)) { throw "The pinned FFmpeg port does not contain the expected configure-options anchor." }
+          $replacement = $needle + [Environment]::NewLine + 'string(APPEND OPTIONS " --disable-encoders")'
+          $portText = $portText.Replace($needle, $replacement)
+          [System.IO.File]::WriteAllText($portfile, $portText, [System.Text.UTF8Encoding]::new($false))
+          if (-not [System.IO.File]::ReadAllText($portfile).Contains("--disable-encoders")) {
+            throw "FFmpeg encoder-disable option was not written to the pinned port."
+          }
 
       - name: Configure CMake
         shell: pwsh
