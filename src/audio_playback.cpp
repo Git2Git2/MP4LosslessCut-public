@@ -211,7 +211,8 @@ namespace
     }
 
     bool DecodeAndQueue(
-        AVCodecContext* codec, SwrContext* resampler, AVFrame* frame,
+        AVCodecContext* codec, AVStream* stream, double startSeconds,
+        SwrContext* resampler, AVFrame* frame,
         int outputChannels, AVSampleFormat outputFormat,
         std::vector<uint8_t>& pending)
     { 
