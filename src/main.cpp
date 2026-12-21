@@ -241,6 +241,33 @@ namespace
         return g_playback.PositionSeconds();
     }
 
+    void UpdateTimelineUi(double seconds)
+    {
+        if (g_durationSeconds <= 0.0)
+            return;
+
+        seconds = (std::clamp)(seconds, 0.0, g_durationSeconds);
+        SendMessageW(g_seekBar, TBM_SETPOS, TRUE,
+            static_cast<LPARAM>(std::llround(
+                seconds / g_durationSeconds * kSeekRange)));
+        // The custom-painted playhead spans more than the native thumb's
+        // invalidation rectangle, so repaint the full timeline.
+        InvalidateRect(g_seekBar, nullptr, FALSE);
+
+        const auto whole = static_cast<std::int64_t>(seconds);
+        const auto total = static_cast<std::int64_t>(g_durationSeconds);
+        wchar_t timeText[96]{};
+        swprintf_s(timeText, _countof(timeText),
+            L"%02lld:%02lld:%02lld / %02lld:%02lld:%02lld",
+            static_cast<long long>(whole / 3600),
+            static_cast<long long>((whole / 60) % 60),
+            static_cast<long long>(whole % 60),
+            static_cast<long long>(total / 3600),
+            static_cast<long long>((total / 60) % 60),
+            static_cast<long long>(total % 60));
+        SetWindowTextW(g_timeLabel, timeText);
+    }
+
     std::wstring FormatBoundaryTime(const BoundaryPoint& point)
     {
         if (!point.valid)
@@ -382,13 +409,8 @@ namespace
             return;
         }
         g_playback.SetPositionSeconds(owned->seconds);
-        if (g_durationSeconds > 0.0) {
-            const double ratio = (std::clamp)(
-                owned->seconds / g_durationSeconds, 0.0, 1.0);
-            SendMessageW(g_seekBar, TBM_SETPOS, TRUE,
-                static_cast<LPARAM>(std::llround(ratio * kSeekRange)));
-        }
-        SetStatusMessage( L"選択したフレームで一時停止しています。");
+        UpdateTimelineUi(owned->seconds);
+        SetStatusMessage( L"選択したフレームで一時停止しています。")
         UpdateBoundaryUi();
     }
 
@@ -847,7 +869,7 @@ namespace
             SetStatusMessage(L"");
             g_durationSeconds = result->durationSeconds;
             g_videoLoaded = true;
-            SendMessageW(g_seekBar, TBM_SETPOS, TRUE, 0);
+            UpdateTimelineUi(0.0);
             UpdateBoundaryUi();
             EnableWindow(g_playButton, TRUE);
         }
@@ -905,12 +927,14 @@ namespace
             g_playbackPaused = false;
             SetWindowTextW(g_playButton, L"一時停止");
             SetStatusMessage(L"映像と音声を再生しています。");
+            UpdateTimelineUi(CurrentPlaybackPositionSeconds());
         } else {
             g_playback.TogglePause();
             g_audioPlayback.TogglePause();
             g_playbackPaused = !g_playbackPaused;
             SetWindowTextW(g_playButton, g_playbackPaused ? L"再開" : L"一時停止");
             SetStatusMessage( g_playbackPaused ? L"一時停止中" : L"映像を再生しています。");
+            UpdateTimelineUi(CurrentPlaybackPositionSeconds());
         }
     }
 
@@ -1287,14 +1311,17 @@ namespace
         case kSeekPreviewFrameMessage:
             HandleSeekPreviewFrame(reinterpret_cast<SeekPreviewResult*>(lParam));
             return 0;
-        case kPlaybackEndedMessage:
+        case kPlaybackEndedMessage: {
+            const double finalSeconds = CurrentPlaybackPositionSeconds();
             CancelPlaybackStartup(window);
             g_playbackActive = false;
             g_playbackPaused = false;
             g_audioPlayback.Stop();
             SetWindowTextW(g_playButton, L"再生");
+            UpdateTimelineUi(finalSeconds);
             SetStatusMessage( L"再生が終了しました。");
             return 0;
+        }
         case WM_HSCROLL:
             if (g_boundarySearchActive)
                 return 0;
@@ -1359,25 +1386,9 @@ namespace
                     StartNavigation(window, g_repeatKind);
                 return 0;
             }
-            if (wParam == kUiTimerId && !g_seekDragging && !g_seekPreviewActive &&
-                g_durationSeconds > 0.0) {
-                double seconds = CurrentPlaybackPositionSeconds();
-                if (seconds < 0.0) seconds = 0.0;
-                if (seconds > g_durationSeconds) seconds = g_durationSeconds;
-                SendMessageW(g_seekBar, TBM_SETPOS, TRUE,
-                    static_cast<LPARAM>(seconds / g_durationSeconds * kSeekRange));
-                // The custom-painted playhead spans more than the native thumb's
-                // invalidation rectangle. Repaint the full timeline to erase its
-                // previous position cleanly.
-                InvalidateRect(g_seekBar, nullptr, FALSE);
-                const auto whole = static_cast<int64_t>(seconds);
-                const auto total = static_cast<int64_t>(g_durationSeconds);
-                wchar_t timeText[96]{};
-                swprintf_s(timeText, _countof(timeText), L"%02lld:%02lld:%02lld / %02lld:%02lld:%02lld",
-                    static_cast<long long>(whole / 3600), static_cast<long long>((whole / 60) % 60),
-                    static_cast<long long>(whole % 60), static_cast<long long>(total / 3600),
-                    static_cast<long long>((total / 60) % 60), static_cast<long long>(total % 60));
-                SetWindowTextW(g_timeLabel, timeText);
+            if (wParam == kUiTimerId && g_playbackActive && !g_playbackPaused &&
+                !g_seekDragging && !g_seekPreviewActive && g_durationSeconds > 0.0) {
+                UpdateTimelineUi(CurrentPlaybackPositionSeconds());
             }
             return 0;
         case WM_SYSCOMMAND:
