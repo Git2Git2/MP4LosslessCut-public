@@ -254,6 +254,7 @@ void SeekPreviewWorker::Run(std::wstring path)
             if (av_hwdevice_ctx_create(&hardwareDevice, AV_HWDEVICE_TYPE_D3D11VA,
                 nullptr, nullptr, 0) < 0) {
                 hardwareState.pixelFormat = AV_PIX_FMT_NONE;
+                hardwareState.selected = false;
                 hardwareDevice = nullptr;
             }
             break;
