@@ -138,7 +138,6 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     const std::wstring& outputPath, const BoundaryPoint& start,
     const BoundaryPoint& end, const std::atomic_bool& cancelled) {
     LosslessExportResult result;
-    PriorityRestore priority;
     if (cancelled.load()) { result.cancelled = true; return result; }
     if (!start.valid || !end.valid || !IsValidBoundaryInterval(start, end) ||
         start.timeBase.num <= 0 || start.timeBase.den <= 0 ||
@@ -151,13 +150,14 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     if (GetFileAttributesW(outputPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
         result.error = L"同名のファイルが既に存在します。別の保存先を指定してください。"; return result;
     }
+    PriorityRestore priority;
     FileLock sourceLock;
     if (!sourceLock.Open(inputPath)) {
         result.error = L"元ファイルを読み取り専用で確保できません。他のアプリで使用中の可能性があります。";
         return result;
     }
-    std::string inPath, outPath;
-    if (!ToUtf8(inputPath, inPath) || !ToUtf8(outputPath, outPath)) {
+    std::string inPath;
+    if (!ToUtf8(inputPath, inPath)) {
         result.error = L"ファイルパスをUTF-8に変換できません。"; return result;
     }
     std::wstring tempPath;
