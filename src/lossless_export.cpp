@@ -50,7 +50,11 @@ struct FormatOwner {
     AVFormatContext* context = nullptr;
     ~FormatOwner() {
         if (!context) return;
-        if (context->pb && !(context->oformat->flags & AVFMT_NOFILE))
+        if (context->iformat) {
+            avformat_close_input(&context);
+            return;
+        }
+        if (context->pb && context->oformat && !(context->oformat->flags & AVFMT_NOFILE))
             avio_closep(&context->pb);
         avformat_free_context(context);
     }
