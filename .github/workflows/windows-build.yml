@@ -41,7 +41,7 @@ jobs:
             if ([string]::IsNullOrWhiteSpace($before) -or $before -match '^0+$') {
               $changed = $true
             } else {
-              git diff --quiet $before $env:GITHUB_SHA -- CMakeLists.txt vcpkg.json vcpkg-configuration.json triplets patches .github/workflows/windows-build.yml
+              git diff --quiet $before $env:GITHUB_SHA -- CMakeLists.txt vcpkg.json vcpkg-configuration.json triplets patches
               $gitDiffExit = $LASTEXITCODE
               $changed = ($gitDiffExit -eq 1)
               if ($gitDiffExit -gt 1) { throw 'Could not determine whether FFmpeg build inputs changed.' }
@@ -61,14 +61,14 @@ jobs:
         run: |
           $portfile = Join-Path $env:VCPKG_ROOT "ports/ffmpeg/portfile.cmake"
           $portText = [System.IO.File]::ReadAllText($portfile)
-          $needle = 'set(OPTIONS "--enable-pic --disable-doc --enable-runtime-cpudetect --disable-autodetect")'
+          $needle = 'message(STATUS "Building Options: ${OPTIONS}")'
           if ($portText.Contains("--disable-encoders")) { throw "FFmpeg encoder-disable option was already applied unexpectedly." }
-          if (-not $portText.Contains($needle)) { throw "The pinned FFmpeg port does not contain the expected configure-options anchor." }
-          $replacement = $needle + [Environment]::NewLine + 'string(APPEND OPTIONS " --disable-encoders")'
+          if (-not $portText.Contains($needle)) { throw "The pinned FFmpeg port does not contain the final configure-options anchor." }
+          $replacement = 'string(APPEND OPTIONS " --disable-encoders")' + [Environment]::NewLine + $needle
           $portText = $portText.Replace($needle, $replacement)
           [System.IO.File]::WriteAllText($portfile, $portText, [System.Text.UTF8Encoding]::new($false))
-          if (-not [System.IO.File]::ReadAllText($portfile).Contains("--disable-encoders")) {
-            throw "FFmpeg encoder-disable option was not written to the pinned port."
+          if (-not [System.IO.File]::ReadAllText($portfile).Contains('string(APPEND OPTIONS " --disable-encoders")')) {
+            throw "FFmpeg encoder-disable option was not written to the final port options."
           }
 
       - name: Configure CMake
@@ -211,8 +211,9 @@ jobs:
           if ($verificationText -notmatch '(?i)--enable-shared' -or $verificationText -notmatch '(?i)--disable-static') {
             throw "The FFmpeg configure/build materials do not confirm shared-library-only output."
           }
-          if ($verificationText -notmatch '(?i)--disable-encoders') {
-            throw "The FFmpeg build materials do not confirm that all encoders are disabled."
+          $finalOptionsLine = @($buildLogLines = Get-Content -LiteralPath $buildLog.FullName | Where-Object { $_ -match 'Building Options:' }) | Select-Object -First 1
+          if (-not $finalOptionsLine -or $finalOptionsLine -notmatch '(?i)--disable-encoders') {
+            throw "The final FFmpeg configure options do not confirm that all encoders are disabled."
           }
 
           $copyright = "build/vcpkg_installed/x64-windows-staticcrt/share/ffmpeg/copyright"
