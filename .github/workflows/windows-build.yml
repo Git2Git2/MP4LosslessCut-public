@@ -5,6 +5,12 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      refresh_ffmpeg_source:
+        description: Rebuild the FFmpeg corresponding-source package
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: windows-build-${{ github.ref }}
@@ -20,6 +26,279 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect FFmpeg source-package changes
+        id: ffmpeg_source
+        shell: pwsh
+        run: |
+          $changed = $false
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $changed = ('${{ inputs.refresh_ffmpeg_source }}' -eq 'true')
+          } else {
+            $before = '${{ github.event.before }}'
+            if ([string]::IsNullOrWhiteSpace($before) -or $before -match '^0+
+      - name: Set up vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: '383f2d8161f32597e5f61ee3685283cefd5d48cd'
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_TARGET_TRIPLET=x64-windows-staticcrt" `
+            "-DVCPKG_OVERLAY_TRIPLETS=$env:GITHUB_WORKSPACE/triplets"
+
+      - name: Build Release
+        run: cmake --build build --config Release --parallel
+
+      - name: Run native tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify runtime dependencies
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe was not found."
+          }
+
+          $vsInstall = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vsInstall) {
+            throw "Visual Studio installation was not found."
+          }
+
+          $dumpbinRoot = Join-Path $vsInstall "VC/Tools/MSVC"
+          $dumpbin = Get-ChildItem -Path $dumpbinRoot -Filter dumpbin.exe -Recurse |
+            Sort-Object FullName |
+            Select-Object -Last 1
+
+          if (-not $dumpbin) {
+            throw "dumpbin.exe was not found."
+          }
+
+          $ffmpegBin = "build/vcpkg_installed/x64-windows-staticcrt/bin"
+          $dlls = @(Get-ChildItem -Path $ffmpegBin -Filter *.dll -File)
+          if (-not $dlls) {
+            throw "FFmpeg runtime DLLs were not found."
+          }
+
+          $requiredDllPatterns = @("avcodec-*.dll", "avformat-*.dll", "avutil-*.dll", "swresample-*.dll")
+          foreach ($pattern in $requiredDllPatterns) {
+            if (-not (Get-ChildItem -Path $ffmpegBin -Filter $pattern -File)) {
+              throw "Required FFmpeg runtime DLL is missing: $pattern"
+            }
+          }
+
+          $binaries = @((Resolve-Path "build/Release/MP4LosslessCut.exe").Path) + @($dlls | ForEach-Object { $_.FullName })
+          foreach ($binary in $binaries) {
+            Write-Host "Inspecting $binary"
+            $dependencies = & $dumpbin.FullName /dependents $binary
+            if ($LASTEXITCODE -ne 0) {
+              throw "Dependency inspection failed for $binary"
+            }
+            $dependencies | ForEach-Object { Write-Host $_ }
+            if ($dependencies -match '(?i)(VCRUNTIME140|MSVCP140)') {
+              throw "A binary still depends on a Visual C++ runtime DLL: $binary"
+            }
+          }
+
+          Write-Host "No dynamic MSVC runtime dependency detected."
+
+      - name: Prepare FFmpeg corresponding-source materials
+        if: steps.ffmpeg_source.outputs.changed == 'true'
+        shell: pwsh
+        run: |
+          $sourceDir = "dist/licenses/ffmpeg-source"
+          $patchDir = Join-Path $sourceDir "vcpkg-patches"
+          New-Item -ItemType Directory -Force -Path $patchDir | Out-Null
+
+          $sourceUrl = "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n9.1.tar.gz"
+          $sourceArchive = Join-Path $env:RUNNER_TEMP "ffmpeg-n9.1-source.tar.gz"
+          Invoke-WebRequest -Uri $sourceUrl -OutFile $sourceArchive
+
+          $expectedSha512 = "07f011a15b40b3620dddd438be595952858c10868c799a50fda2adc14dbf605a47fe2819db387d9bf6fbf960b7182b6f1648bd933b5bf62f6f6db7153a0fe822"
+          $actualSha512 = (Get-FileHash -LiteralPath $sourceArchive -Algorithm SHA512).Hash.ToLowerInvariant()
+          if ($actualSha512 -ne $expectedSha512) {
+            throw "FFmpeg n9.1 source archive SHA-512 mismatch."
+          }
+          Copy-Item $sourceArchive (Join-Path $sourceDir "ffmpeg-n9.1-source.tar.gz")
+
+          $vcpkgFfmpegPort = Join-Path $env:VCPKG_ROOT "ports/ffmpeg"
+          foreach ($name in @("portfile.cmake", "build.sh.in", "vcpkg.json")) {
+            $path = Join-Path $vcpkgFfmpegPort $name
+            if (-not (Test-Path -LiteralPath $path)) {
+              throw "Required vcpkg FFmpeg build material is missing: $name"
+            }
+            Copy-Item $path $sourceDir
+          }
+
+          $patches = @(Get-ChildItem -LiteralPath $vcpkgFfmpegPort -Filter *.patch -File)
+          if (-not $patches) {
+            throw "No vcpkg FFmpeg patches were found."
+          }
+          Copy-Item $patches.FullName $patchDir
+
+          $ffmpegBuildTree = Join-Path $env:VCPKG_ROOT "buildtrees/ffmpeg"
+          if (-not (Test-Path -LiteralPath $ffmpegBuildTree)) {
+            throw "The vcpkg FFmpeg build tree was not found."
+          }
+
+          $releaseBuildDir = Get-ChildItem -LiteralPath $ffmpegBuildTree -Directory |
+            Where-Object { $_.Name -like "*x64-windows-staticcrt-rel*" } |
+            Select-Object -First 1
+          if (-not $releaseBuildDir) {
+            throw "The exact FFmpeg Release build directory was not found."
+          }
+
+          $configLog = Join-Path $releaseBuildDir.FullName "ffbuild/config.log"
+          $buildScript = Join-Path $releaseBuildDir.FullName "build.sh"
+          if (-not (Test-Path -LiteralPath $configLog) -or -not (Test-Path -LiteralPath $buildScript)) {
+            throw "FFmpeg configure log or generated build script is missing."
+          }
+          Copy-Item $configLog (Join-Path $sourceDir "ffmpeg-config.log")
+          Copy-Item $buildScript (Join-Path $sourceDir "ffmpeg-build.sh")
+
+          $buildLogs = @(Get-ChildItem -LiteralPath $ffmpegBuildTree -Filter "build-x64-windows-staticcrt-rel-out.log" -File -Recurse)
+          if (-not $buildLogs) {
+            throw "The vcpkg FFmpeg build output log was not found."
+          }
+          $buildLog = $buildLogs | Select-Object -First 1
+          Copy-Item $buildLog.FullName (Join-Path $sourceDir "vcpkg-ffmpeg-build.log")
+
+          $verificationText = (Get-Content -LiteralPath $configLog -Raw) +
+            (Get-Content -LiteralPath $buildScript -Raw) +
+            (Get-Content -LiteralPath $buildLog.FullName -Raw)
+          if ($verificationText -match '(?i)--enable-gpl|--enable-nonfree|--enable-version3') {
+            throw "The FFmpeg build materials contain a GPL, nonfree, or LGPLv3-enabling option."
+          }
+          if ($verificationText -notmatch '(?i)--enable-shared' -or $verificationText -notmatch '(?i)--disable-static') {
+            throw "The FFmpeg configure/build materials do not confirm shared-library-only output."
+          }
+
+          $copyright = "build/vcpkg_installed/x64-windows-staticcrt/share/ffmpeg/copyright"
+          if (-not (Test-Path -LiteralPath $copyright)) {
+            throw "The installed FFmpeg copyright notice is missing."
+          }
+          Copy-Item $copyright (Join-Path $sourceDir "FFmpeg-COPYING.txt")
+
+          $sbom = "build/vcpkg_installed/x64-windows-staticcrt/share/ffmpeg/sbom.spdx.json"
+          if (Test-Path -LiteralPath $sbom) {
+            Copy-Item $sbom (Join-Path $sourceDir "FFmpeg-SBOM.spdx.json")
+          }
+
+          $patchFiles = Get-ChildItem -LiteralPath $patchDir -Filter *.patch -File
+          $patchFiles | Sort-Object Name | ForEach-Object {
+            Add-Content -LiteralPath (Join-Path $sourceDir "changes.diff") -Value (Get-Content -LiteralPath $_.FullName -Raw)
+          }
+
+          @"
+          FFmpeg version: 9.1 (upstream tag n9.1)
+          Upstream source archive SHA-512: $actualSha512
+          vcpkg baseline: 383f2d8161f32597e5f61ee3685283cefd5d48cd
+          vcpkg port version: 9.1#3
+          Target: x64-windows-staticcrt
+          Linkage: shared DLLs; static MSVC runtime
+          Enabled FFmpeg components: avcodec, avformat, swresample
+          GPL / nonfree / version3 options: not enabled (verified against build log)
+          Source archive, vcpkg port recipe, build script, applied patch set, generated configure log, and build output log are included alongside the application.
+          "@ | Set-Content -LiteralPath (Join-Path $sourceDir "FFmpeg-BUILD-INFO.txt") -Encoding utf8
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path (Join-Path $sourceDir '*') -DestinationPath 'dist/MP4LosslessCut-ffmpeg-source.zip' -Force
+          $sourceCheck = Join-Path $env:RUNNER_TEMP 'ffmpeg-source-package-check'
+          if (Test-Path $sourceCheck) { Remove-Item $sourceCheck -Recurse -Force }
+          Expand-Archive -LiteralPath 'dist/MP4LosslessCut-ffmpeg-source.zip' -DestinationPath $sourceCheck
+          foreach ($required in @('ffmpeg-n9.1-source.tar.gz','FFmpeg-COPYING.txt','FFmpeg-BUILD-INFO.txt','ffmpeg-config.log','changes.diff')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $sourceCheck $required) -PathType Leaf)) { throw "Required FFmpeg source package file is missing: $required" }
+          }
+          Write-Host "FFmpeg source ZIP size: $((Get-Item 'dist/MP4LosslessCut-ffmpeg-source.zip').Length) bytes"
+
+          @"
+          This software uses libraries from the FFmpeg project under the GNU Lesser General Public License (LGPL) version 2.1 or later.
+          FFmpeg project: https://ffmpeg.org/
+          The FFmpeg libraries are dynamically linked DLLs and may be replaced independently.
+          The corresponding FFmpeg n9.1 source archive, license text, vcpkg patches, and build materials are supplied separately in MP4LosslessCut-ffmpeg-source.zip.
+          See that companion archive and FFmpeg-COPYING.txt for license terms and corresponding source.
+          "@ | Set-Content -LiteralPath "dist/THIRD-PARTY-NOTICES.txt" -Encoding utf8
+
+      - name: Create and verify ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "build/Release/MP4LosslessCut.exe" "dist/MP4LosslessCut.exe"
+          Copy-Item "build/vcpkg_installed/x64-windows-staticcrt/bin/*.dll" "dist/"
+          @"
+          Application=MP4LosslessCut
+          Version=0.2.0
+          Commit=$env:GITHUB_SHA
+          Configuration=Release
+          Architecture=x64
+          MSVCRuntime=Static
+          FFmpeg=9.1
+          FFmpegFeatures=avcodec,avformat,swresample
+          FFmpegTriplet=x64-windows-staticcrt
+          VcpkgBaseline=383f2d8161f32597e5f61ee3685283cefd5d48cd
+          "@ | Set-Content -Path "dist/build-info.txt" -Encoding utf8
+
+          $appZipPath = "dist/MP4LosslessCut-windows-x64.zip"
+          $temporaryAppZip = Join-Path $env:RUNNER_TEMP "MP4LosslessCut-windows-x64.zip"
+
+          # Keep the frequently downloaded application package small.
+          $appFiles = @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt") + @(Get-ChildItem -LiteralPath "dist" -Filter *.dll -File | ForEach-Object { $_.Name })
+          Compress-Archive -Path ($appFiles | ForEach-Object { Join-Path "dist" $_ }) -DestinationPath $temporaryAppZip -Force
+
+          Copy-Item -LiteralPath $temporaryAppZip -Destination $appZipPath -Force
+
+          $testRoot = Join-Path $env:RUNNER_TEMP "mp4losslesscut-package-check"
+          if (Test-Path $testRoot) { Remove-Item $testRoot -Recurse -Force }
+          New-Item -ItemType Directory -Path $testRoot | Out-Null
+          $appTestRoot = Join-Path $testRoot "app"
+          New-Item -ItemType Directory -Path $appTestRoot | Out-Null
+          Expand-Archive -LiteralPath $appZipPath -DestinationPath $appTestRoot
+
+          $requiredAppFiles = @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt")
+          foreach ($relativePath in $requiredAppFiles) {
+            if (-not (Test-Path -LiteralPath (Join-Path $appTestRoot $relativePath) -PathType Leaf)) { throw "Required application package file is missing: $relativePath" }
+          }
+
+          $dlls = @(Get-ChildItem -LiteralPath $appTestRoot -Filter *.dll -File)
+          if ($dlls.Count -lt 4) { throw "The application ZIP does not contain all expected FFmpeg runtime DLLs." }
+          $buildInfo = Get-Content -LiteralPath (Join-Path $appTestRoot "build-info.txt") -Raw
+          if ($buildInfo -notmatch "(?m)^Commit=$([regex]::Escape($env:GITHUB_SHA))\s*$") { throw "The package build-info.txt does not match the source commit." }
+          if ($buildInfo -notmatch "(?m)^Architecture=x64\s*$") { throw "The package is not marked as x64." }
+          Write-Host "Application ZIP size: $((Get-Item $appZipPath).Length) bytes"
+          Write-Host "Both package contents verified."
+
+      - name: Upload application artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MP4LosslessCut-windows-x64
+          path: dist/MP4LosslessCut-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload FFmpeg corresponding-source artifact
+        if: steps.ffmpeg_source.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MP4LosslessCut-ffmpeg-source
+          path: dist/MP4LosslessCut-ffmpeg-source.zip
+          if-no-files-found: error
+          retention-days: 90
+) {
+              $changed = $true
+            } else {
+              git diff --quiet $before $env:GITHUB_SHA -- CMakeLists.txt vcpkg.json vcpkg-configuration.json triplets .github/workflows/windows-build.yml
+              $changed = ($LASTEXITCODE -eq 1)
+              if ($LASTEXITCODE -gt 1) { throw 'Could not determine whether FFmpeg build inputs changed.' }
+            }
+          }
+          "changed=$($changed.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Regenerate FFmpeg source package: $changed"
 
       - name: Set up vcpkg
         uses: lukka/run-vcpkg@v11
