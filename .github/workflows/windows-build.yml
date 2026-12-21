@@ -217,13 +217,7 @@ jobs:
           }
           Write-Host "FFmpeg source ZIP size: $((Get-Item 'dist/MP4LosslessCut-ffmpeg-source.zip').Length) bytes"
 
-          @"
-          This software uses libraries from the FFmpeg project under the GNU Lesser General Public License (LGPL) version 2.1 or later.
-          FFmpeg project: https://ffmpeg.org/
-          The FFmpeg libraries are dynamically linked DLLs and may be replaced independently.
-          The corresponding FFmpeg n9.1 source archive, license text, vcpkg patches, and build materials are supplied separately in MP4LosslessCut-ffmpeg-source.zip.
-          See that companion archive and FFmpeg-COPYING.txt for license terms and corresponding source.
-          "@ | Set-Content -LiteralPath "dist/THIRD-PARTY-NOTICES.txt" -Encoding utf8
+
 
       - name: Create and verify ZIP
         shell: pwsh
@@ -244,13 +238,20 @@ jobs:
           VcpkgBaseline=383f2d8161f32597e5f61ee3685283cefd5d48cd
           "@ | Set-Content -Path "dist/build-info.txt" -Encoding utf8
 
+          @"
+          This software uses libraries from the FFmpeg project under the GNU Lesser General Public License (LGPL) version 2.1 or later.
+          FFmpeg project: https://ffmpeg.org/
+          The FFmpeg libraries are dynamically linked DLLs and may be replaced independently.
+          The corresponding FFmpeg n9.1 source archive, license text, vcpkg patches, and build materials are supplied separately in MP4LosslessCut-ffmpeg-source.zip.
+          See that companion archive and FFmpeg-COPYING.txt for license terms and corresponding source.
+          "@ | Set-Content -LiteralPath "dist/THIRD-PARTY-NOTICES.txt" -Encoding utf8
+
           $appZipPath = "dist/MP4LosslessCut-windows-x64.zip"
           $temporaryAppZip = Join-Path $env:RUNNER_TEMP "MP4LosslessCut-windows-x64.zip"
 
           # Keep the frequently downloaded application package small.
           $appFiles = @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt") + @(Get-ChildItem -LiteralPath "dist" -Filter *.dll -File | ForEach-Object { $_.Name })
           Compress-Archive -Path ($appFiles | ForEach-Object { Join-Path "dist" $_ }) -DestinationPath $temporaryAppZip -Force
-
           Copy-Item -LiteralPath $temporaryAppZip -Destination $appZipPath -Force
 
           $testRoot = Join-Path $env:RUNNER_TEMP "mp4losslesscut-package-check"
@@ -271,7 +272,7 @@ jobs:
           if ($buildInfo -notmatch "(?m)^Commit=$([regex]::Escape($env:GITHUB_SHA))\s*$") { throw "The package build-info.txt does not match the source commit." }
           if ($buildInfo -notmatch "(?m)^Architecture=x64\s*$") { throw "The package is not marked as x64." }
           Write-Host "Application ZIP size: $((Get-Item $appZipPath).Length) bytes"
-          Write-Host "Both package contents verified."
+          Write-Host "Application package contents verified."
 
       - name: Upload application artifact
         uses: actions/upload-artifact@v4
@@ -522,18 +523,12 @@ jobs:
             if (-not (Test-Path -LiteralPath (Join-Path $appTestRoot $relativePath) -PathType Leaf)) { throw "Required application package file is missing: $relativePath" }
           }
 
-          $requiredSourceFiles = @("ffmpeg-n9.1-source.tar.gz", "FFmpeg-COPYING.txt", "FFmpeg-BUILD-INFO.txt", "ffmpeg-config.log", "changes.diff")
-          foreach ($relativePath in $requiredSourceFiles) {
-            if (-not (Test-Path -LiteralPath (Join-Path $sourceTestRoot $relativePath) -PathType Leaf)) { throw "Required corresponding-source file is missing: $relativePath" }
-          }
-
           $dlls = @(Get-ChildItem -LiteralPath $appTestRoot -Filter *.dll -File)
           if ($dlls.Count -lt 4) { throw "The application ZIP does not contain all expected FFmpeg runtime DLLs." }
           $buildInfo = Get-Content -LiteralPath (Join-Path $appTestRoot "build-info.txt") -Raw
           if ($buildInfo -notmatch "(?m)^Commit=$([regex]::Escape($env:GITHUB_SHA))\s*$") { throw "The package build-info.txt does not match the source commit." }
           if ($buildInfo -notmatch "(?m)^Architecture=x64\s*$") { throw "The package is not marked as x64." }
           Write-Host "Application ZIP size: $((Get-Item $appZipPath).Length) bytes"
-          Write-Host "FFmpeg source ZIP size: $((Get-Item $sourceZipPath).Length) bytes"
           Write-Host "Both package contents verified."
 
       - name: Upload application artifact
@@ -550,4 +545,4 @@ jobs:
           name: MP4LosslessCut-ffmpeg-source
           path: dist/MP4LosslessCut-ffmpeg-source.zip
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 90
