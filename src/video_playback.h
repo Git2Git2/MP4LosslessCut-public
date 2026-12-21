@@ -24,6 +24,7 @@ public:
     void TogglePause();
     void Stop();
     void FramePresented();
+    const VideoFrameView* PendingFrameView();
     double PositionSeconds() const { return positionSeconds_.load(); }
     void SetPositionSeconds(double seconds) { positionSeconds_.store(seconds); }
 
@@ -38,6 +39,7 @@ private:
     std::condition_variable condition_;
     bool paused_ = false;
     bool waitingForFrame_ = false;
+    VideoFrameView currentFrameView_;
     const std::atomic<double>* audioClock_ = nullptr;
     const std::atomic_bool* audioClockActive_ = nullptr;
     double audioClockOrigin_ = 0.0;

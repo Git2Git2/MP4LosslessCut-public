@@ -13,6 +13,7 @@ public:
 
     bool Initialize(HWND window, std::wstring& error);
     bool SetFrame(const VideoFrame& frame, std::wstring& error);
+    bool SetFrame(const VideoFrameView& frame, std::wstring& error);
     void Resize();
     void Render();
 

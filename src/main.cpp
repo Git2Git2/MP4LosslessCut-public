@@ -348,6 +348,18 @@ namespace
         g_navigationActive = false;
     }
 
+    void DiscardQueuedPlaybackMessages(HWND window)
+    {
+        if (!window) return;
+        MSG stale{};
+        // The frame notification carries no owning pointer. The pending view
+        // remains inside VideoPlayback and is valid only until Stop() completes.
+        while (PeekMessageW(&stale, window, kPlaybackFrameMessage,
+            kPlaybackFrameMessage, PM_REMOVE)) {}
+        while (PeekMessageW(&stale, window, kPlaybackEndedMessage,
+            kPlaybackEndedMessage, PM_REMOVE)) {}
+    }
+
     void CancelPlaybackStartup(HWND window);
     void StopSeekPreview(HWND window);
 
@@ -366,10 +378,7 @@ namespace
         CancelPlaybackStartup(window);
         g_playback.Stop();
         g_audioPlayback.Stop();
-        MSG staleFrame{};
-        while (PeekMessageW(&staleFrame, window, kPlaybackFrameMessage,
-            kPlaybackFrameMessage, PM_REMOVE))
-            delete reinterpret_cast<VideoFrame*>(staleFrame.lParam);
+        DiscardQueuedPlaybackMessages(window);
 
         g_playbackActive = false;
         g_playbackPaused = false;
@@ -616,6 +625,7 @@ namespace
         // Join any previous workers before resetting their shared startup gate.
         CancelPlaybackStartup(window);
         g_playback.Stop();
+        DiscardQueuedPlaybackMessages(window);
         g_audioPlayback.Stop();
         g_playbackStartGate.Reset();
         g_playback.SetPositionSeconds(startSeconds);
@@ -640,6 +650,7 @@ namespace
         if (g_playbackStartGate.videoFailed.load()) {
             CancelPlaybackStartup(window);
             g_playback.Stop();
+            DiscardQueuedPlaybackMessages(window);
             g_audioPlayback.Stop();
             g_playbackActive = false;
             g_playbackPaused = false;
@@ -682,10 +693,7 @@ namespace
         CancelPlaybackStartup(window);
         g_playback.Stop();
         g_audioPlayback.Stop();
-        MSG stale{};
-        while (PeekMessageW(&stale, window, kPlaybackFrameMessage,
-            kPlaybackFrameMessage, PM_REMOVE))
-            delete reinterpret_cast<VideoFrame*>(stale.lParam);
+        DiscardQueuedPlaybackMessages(window);
         g_playbackActive = false;
         g_playbackPaused = false;
 
@@ -783,6 +791,7 @@ namespace
                 CancelPlaybackStartup(GetParent(g_seekBar));
                 g_audioPlayback.Stop();
                 g_playback.Stop();
+                DiscardQueuedPlaybackMessages(GetParent(g_seekBar));
                 SetWindowTextW(g_playButton, L"再生");
                 SetStatusMessage(startError.c_str());
             }
@@ -888,13 +897,16 @@ namespace
         }
     }
 
-    void HandlePlaybackFrame(VideoFrame* frame)
+    void HandlePlaybackFrame()
     {
+        const VideoFrameView* frame = g_playback.PendingFrameView();
         if (frame) {
             std::wstring error;
-            g_videoRenderer.SetFrame(*frame, error);
-            delete frame;
+            if (!g_videoRenderer.SetFrame(*frame, error))
+                SetStatusMessage(error.c_str());
         }
+        // SetFrame's UpdateSubresource calls have consumed the source pointers.
+        // Only now may the playback worker unref and reuse its AVFrame storage.
         g_playback.FramePresented();
     }
 
@@ -973,9 +985,7 @@ namespace
         g_playback.Stop();
         g_playback.SetPositionSeconds(0.0);
         g_audioPlayback.Stop();
-        MSG staleFrame{};
-        while (PeekMessageW(&staleFrame, window, kPlaybackFrameMessage, kPlaybackFrameMessage, PM_REMOVE))
-            delete reinterpret_cast<VideoFrame*>(staleFrame.lParam);
+        DiscardQueuedPlaybackMessages(window);
         g_playbackActive = false;
         g_playbackPaused = false;
         SetWindowTextW(g_playButton, L"再生");
@@ -1303,7 +1313,7 @@ namespace
             HandleBoundarySearchCompleted(static_cast<std::uint64_t>(wParam));
             return 0;
         case kPlaybackFrameMessage:
-            HandlePlaybackFrame(reinterpret_cast<VideoFrame*>(lParam));
+            HandlePlaybackFrame();
             return 0;
         case kNavigationCompletedMessage:
             HandleNavigationCompleted(reinterpret_cast<NavigationResult*>(lParam));
@@ -1468,9 +1478,7 @@ namespace
             CancelPlaybackStartup(window);
             g_playback.Stop();
             g_audioPlayback.Stop();
-            MSG queued{};
-            while (PeekMessageW(&queued, window, kPlaybackFrameMessage, kPlaybackFrameMessage, PM_REMOVE))
-                delete reinterpret_cast<VideoFrame*>(queued.lParam);
+        DiscardQueuedPlaybackMessages(window);
             g_cancelProbe.store(true);
             if (g_probeThread.joinable())
                 g_probeThread.join();

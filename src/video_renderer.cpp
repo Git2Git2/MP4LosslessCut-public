@@ -231,16 +231,51 @@ bool VideoRenderer::Initialize(HWND window, std::wstring& error)
 
 bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
 {
-    if (!impl_->initialized || frame.width <= 0 || frame.height <= 0 ||
-        frame.y.size() != static_cast<size_t>(frame.width) * frame.height ||
-        frame.u.size() != static_cast<size_t>((frame.width + 1) / 2) * ((frame.height + 1) / 2) ||
-        frame.v.size() != frame.u.size()) {
+    if (frame.width <= 0 || frame.height <= 0) {
+        error = L"映像フレームのデータが不正です。";
+        return false;
+    }
+    const size_t ySize = static_cast<size_t>(frame.width) * frame.height;
+    const size_t chromaSize =
+        static_cast<size_t>(frame.width / 2 + frame.width % 2) *
+        (frame.height / 2 + frame.height % 2);
+    if (frame.y.size() != ySize || frame.u.size() != chromaSize ||
+        frame.v.size() != chromaSize) {
         error = L"映像フレームのデータが不正です。";
         return false;
     }
 
-    const UINT cw = static_cast<UINT>((frame.width + 1) / 2);
-    const UINT ch = static_cast<UINT>((frame.height + 1) / 2);
+    VideoFrameView view{};
+    view.width = frame.width;
+    view.height = frame.height;
+    view.fullRange = frame.fullRange;
+    view.bt709 = frame.bt709;
+    view.planes[0] = frame.y.data();
+    view.planes[1] = frame.u.data();
+    view.planes[2] = frame.v.data();
+    view.strides[0] = frame.width;
+    view.strides[1] = frame.width / 2 + frame.width % 2;
+    view.strides[2] = view.strides[1];
+    return SetFrame(view, error);
+}
+
+bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
+{
+    const int chromaWidth = frame.width > 0
+        ? frame.width / 2 + frame.width % 2 : 0;
+    const int chromaHeight = frame.height > 0
+        ? frame.height / 2 + frame.height % 2 : 0;
+    if (!impl_->initialized || frame.width <= 0 || frame.height <= 0 ||
+        !frame.planes[0] || !frame.planes[1] || !frame.planes[2] ||
+        frame.strides[0] < frame.width ||
+        frame.strides[1] < chromaWidth || frame.strides[2] < chromaWidth ||
+        frame.strides[0] <= 0 || frame.strides[1] <= 0 || frame.strides[2] <= 0) {
+        error = L"映像フレームのデータが不正です。";
+        return false;
+    }
+
+    const UINT cw = static_cast<UINT>(chromaWidth);
+    const UINT ch = static_cast<UINT>(chromaHeight);
     const UINT dims[3][2] = {
         {static_cast<UINT>(frame.width), static_cast<UINT>(frame.height)},
         {cw, ch}, {cw, ch}
@@ -296,7 +331,6 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
         impl_->frameHeight = frame.height;
     }
 
-    const std::vector<uint8_t>* planes[3] = { &frame.y, &frame.u, &frame.v };
     if (!impl_->context || !impl_->device) {
         error = L"D3D11描画コンテキストが利用できません。";
         return false;
@@ -306,23 +340,15 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
         ID3D11Texture2D* texture =
             (i == 0) ? impl_->yTexture.Get() :
             (i == 1) ? impl_->uTexture.Get() : impl_->vTexture.Get();
-        const bool textureValid = texture != nullptr;
-        const bool planeSlotValid = planes[i] != nullptr;
-        const size_t planeSize = planeSlotValid ? planes[i]->size() : 0;
-        const bool planeDataValid = planeSlotValid && planeSize != 0;
-        if (!textureValid || !planeSlotValid || !planeDataValid) {
+        if (!texture || !frame.planes[i] ||
+            frame.strides[i] < static_cast<int>(dims[i][0])) {
             error = L"D3D11テクスチャまたは映像プレーンの状態が不正です。";
             return false;
         }
-        const UINT rowBytes = dims[i][0];
-        const size_t expectedBytes = static_cast<size_t>(rowBytes) * dims[i][1];
-        if (planes[i]->size() != expectedBytes) {
-            error = L"映像データのサイズがテクスチャと一致しません。";
-            return false;
-        }
+        const UINT rowPitch = static_cast<UINT>(frame.strides[i]);
         wchar_t detail[512]{};
         const DWORD exceptionCode = TryUpdateSubresource(
-            impl_->context.Get(), texture, planes[i]->data(), rowBytes, 0);
+            impl_->context.Get(), texture, frame.planes[i], rowPitch, 0);
         if (exceptionCode != ERROR_SUCCESS) {
             swprintf_s(detail, _countof(detail),
                 L"ERROR: UpdateSubresource raised SEH exception 0x%08lX on %s plane",

@@ -14,8 +14,6 @@ extern "C" {
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <cstring>
-#include <new>
 #include <vector>
 
 namespace
@@ -40,35 +38,6 @@ namespace
         return result;
     }
 
-    bool CopyFrame(const AVFrame* source, VideoFrame& output)
-    {
-        const auto format = static_cast<AVPixelFormat>(source->format);
-        if (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P)
-            return false;
-        const int w = source->width, h = source->height;
-        const int cw = (w + 1) / 2, ch = (h + 1) / 2;
-        if (w <= 0 || h <= 0 || source->linesize[0] < w ||
-            source->linesize[1] < cw || source->linesize[2] < cw)
-            return false;
-        output.width = w; output.height = h;
-        output.fullRange = format == AV_PIX_FMT_YUVJ420P ||
-            source->color_range == AVCOL_RANGE_JPEG;
-        output.bt709 = source->colorspace == AVCOL_SPC_BT709 ||
-            (source->colorspace == AVCOL_SPC_UNSPECIFIED && h >= 720);
-        output.y.resize(static_cast<size_t>(w) * h);
-        output.u.resize(static_cast<size_t>(cw) * ch);
-        output.v.resize(static_cast<size_t>(cw) * ch);
-        for (int row = 0; row < h; ++row)
-            std::memcpy(output.y.data() + static_cast<size_t>(row) * w,
-                source->data[0] + static_cast<ptrdiff_t>(row) * source->linesize[0], w);
-        for (int row = 0; row < ch; ++row) {
-            std::memcpy(output.u.data() + static_cast<size_t>(row) * cw,
-                source->data[1] + static_cast<ptrdiff_t>(row) * source->linesize[1], cw);
-            std::memcpy(output.v.data() + static_cast<size_t>(row) * cw,
-                source->data[2] + static_cast<ptrdiff_t>(row) * source->linesize[2], cw);
-        }
-        return true;
-    }
 }
 
 VideoPlayback::~VideoPlayback() { Stop(); }
@@ -129,6 +98,12 @@ void VideoPlayback::FramePresented()
         waitingForFrame_ = false;
     }
     condition_.notify_all();
+}
+
+const VideoFrameView* VideoPlayback::PendingFrameView()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return waitingForFrame_ ? &currentFrameView_ : nullptr;
 }
 
 void VideoPlayback::Run(std::wstring path, double startSeconds)
@@ -209,18 +184,40 @@ void VideoPlayback::Run(std::wstring path, double startSeconds)
             displayedSeconds = startSeconds + targetSeconds;
         }
 
-        VideoFrame* output = new (std::nothrow) VideoFrame();
-        if (!output) return false;
-        if (!CopyFrame(decoded, *output)) { delete output; return false; }
+        const auto format = static_cast<AVPixelFormat>(decoded->format);
+        const int width = decoded->width;
+        const int height = decoded->height;
+        const int chromaWidth = width > 0 ? width / 2 + width % 2 : 0;
+        if ((format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) ||
+            width <= 0 || height <= 0 ||
+            !decoded->data[0] || !decoded->data[1] || !decoded->data[2] ||
+            decoded->linesize[0] < width || decoded->linesize[1] < chromaWidth ||
+            decoded->linesize[2] < chromaWidth)
+            return false;
 
-        // The first displayable frame is fully decoded and copied before the
-        // audio worker is allowed to start its clock. This also covers slow
-        // seeks through a long GOP, not only demuxer/decoder initialization.
+        // This view points into the current AVFrame. The worker does not unref
+        // that frame until the UI acknowledges presentation below.
+        VideoFrameView& output = currentFrameView_;
+        output.width = width;
+        output.height = height;
+        output.fullRange = format == AV_PIX_FMT_YUVJ420P ||
+            decoded->color_range == AVCOL_RANGE_JPEG;
+        output.bt709 = decoded->colorspace == AVCOL_SPC_BT709 ||
+            (decoded->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
+        for (int plane = 0; plane < 3; ++plane) {
+            if (decoded->linesize[plane] <= 0)
+                return false;
+            output.planes[plane] = decoded->data[plane];
+            output.strides[plane] = decoded->linesize[plane];
+        }
+
+        // The first displayable frame is ready without an intermediate CPU copy.
+        // Keep the existing startup gate semantics, including slow seeks.
         if (!startup.ready) {
             startup.MarkReady();
             while (startGate_ && !stopping_.load() && !startGate_->released.load())
                 Sleep(2);
-            if (stopping_.load()) { delete output; return false; }
+            if (stopping_.load()) return false;
         }
 
         if (!fallbackStarted && startGate_ && startGate_->audioAvailable.load() &&
@@ -257,15 +254,14 @@ void VideoPlayback::Run(std::wstring path, double startSeconds)
             condition_.wait_for(lock, std::chrono::milliseconds(2),
                 [&] { return stopping_.load() || paused_; });
         }
-        if (stopping_.load()) { delete output; return false; }
+        if (stopping_.load()) return false;
         positionSeconds_.store(displayedSeconds);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             waitingForFrame_ = true;
         }
 
-        if (!PostMessageW(notifyWindow_, frameMessage_, 0, reinterpret_cast<LPARAM>(output))) {
-            delete output;
+        if (!PostMessageW(notifyWindow_, frameMessage_, 0, 0)) {
             std::lock_guard<std::mutex> lock(mutex_);
             waitingForFrame_ = false;
             return false;
