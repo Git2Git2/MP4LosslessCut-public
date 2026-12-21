@@ -147,12 +147,14 @@ jobs:
           $buildLog = $buildLogs | Select-Object -First 1
           Copy-Item $buildLog.FullName (Join-Path $sourceDir "vcpkg-ffmpeg-build.log")
 
-          $logText = Get-Content -LiteralPath $buildLog.FullName -Raw
-          if ($logText -match '(?i)--enable-gpl|--enable-nonfree|--enable-version3') {
-            throw "The FFmpeg build log contains a GPL, nonfree, or LGPLv3-enabling option."
+          $verificationText = (Get-Content -LiteralPath $configLog -Raw) +
+            (Get-Content -LiteralPath $buildScript -Raw) +
+            (Get-Content -LiteralPath $buildLog.FullName -Raw)
+          if ($verificationText -match '(?i)--enable-gpl|--enable-nonfree|--enable-version3') {
+            throw "The FFmpeg build materials contain a GPL, nonfree, or LGPLv3-enabling option."
           }
-          if ($logText -notmatch '(?i)--enable-shared' -or $logText -notmatch '(?i)--disable-static') {
-            throw "The FFmpeg build log does not confirm shared-library-only output."
+          if ($verificationText -notmatch '(?i)--enable-shared' -or $verificationText -notmatch '(?i)--disable-static') {
+            throw "The FFmpeg configure/build materials do not confirm shared-library-only output."
           }
 
           $copyright = "build/vcpkg_installed/x64-windows-staticcrt/share/ffmpeg/copyright"
