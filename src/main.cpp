@@ -812,7 +812,7 @@ namespace
     void HandleProbeCompleted(HWND window)
     {
         if (g_probeThread.joinable()) {
-                g_probeThread.join();
+            g_probeThread.join();
             }
 
         g_isLoading = false;
@@ -829,14 +829,14 @@ namespace
 
         if (result->success)
         {
-                std::wstring renderError;
-                if (!g_videoRenderer.SetFrame(result->firstFrame, renderError)) {
-                SetStatusMessage( renderError.c_str());
+            std::wstring renderError;
+            if (!g_videoRenderer.SetFrame(result->firstFrame, renderError)) {
+                SetStatusMessage(renderError.c_str());
                 g_videoLoaded = false;
                 UpdateBoundaryUi();
                 return;
             }
-                SetStatusMessage(L"");
+            SetStatusMessage(L"");
             g_durationSeconds = result->durationSeconds;
             g_videoLoaded = true;
             SendMessageW(g_seekBar, TBM_SETPOS, TRUE, 0);
