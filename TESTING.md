@@ -31,6 +31,16 @@ Covers deterministic navigation candidate selection:
 - Final-frame candidate behavior.
 - Search stopping conditions.
 
+### `stage7_packet_copy_tests`
+
+Covers conservative packet interval selection rules:
+- Video inclusion within [A, B) and exclusive B handling.
+- Rejection when the exact B marker is skipped or timestamps are missing.
+- Audio packets overlapping either boundary and duration clipping decisions.
+- Invalid durations and timestamp arithmetic overflow.
+
+These are pure policy tests; they do not test FFmpeg muxing or establish that partial compressed audio packets are represented exactly in MP4.
+
 ## Important coverage limits
 
 Passing these tests does **not** establish end-to-end correctness of video decoding, GPU rendering, audio/video synchronization, long-duration playback, or seek-preview responsiveness. Those depend on runtime integration and hardware and are not fully covered by the current native tests.
