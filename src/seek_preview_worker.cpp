@@ -373,6 +373,7 @@ void SeekPreviewWorker::Run(std::wstring path)
             if (copied) {
                 result->requestStartedNs = requestStartedNs;
                 result->diagnosticClick = diagnosticClick;
+                                result->hardwareAccelerated = hardwareState.selected;
                 result->hardwareAccelerated = hardwareState.selected;
                 result->seekMs = seekMs;
                 result->decodeMs = 0.0;
@@ -432,6 +433,7 @@ void SeekPreviewWorker::Run(std::wstring path)
                             if (copied) {
                                 result->requestStartedNs = requestStartedNs;
                                 result->diagnosticClick = diagnosticClick;
+                                result->hardwareAccelerated = hardwareState.selected;
                                 result->seekMs = seekMs;
                                 result->decodeMs = decodeMs;
                                 result->copyMs = copyMs;
@@ -524,6 +526,7 @@ void SeekPreviewWorker::Run(std::wstring path)
                             if (copied) {
                                 result->requestStartedNs = requestStartedNs;
                                 result->diagnosticClick = diagnosticClick;
+                                result->hardwareAccelerated = hardwareState.selected;
                                 result->seekMs = seekMs;
                                 result->decodeMs = decodeMs;
                                 result->copyMs = copyMs;
@@ -570,6 +573,7 @@ void SeekPreviewWorker::Run(std::wstring path)
             if (copied) {
                 result->requestStartedNs = requestStartedNs;
                 result->diagnosticClick = diagnosticClick;
+                                result->hardwareAccelerated = hardwareState.selected;
                 result->seekMs = seekMs;
                 result->decodeMs = decodeMs;
                 result->copyMs = copyMs;
