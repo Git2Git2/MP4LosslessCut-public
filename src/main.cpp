@@ -474,8 +474,7 @@ namespace
                     worker->isStartBoundary = isStartBoundary;
                     worker->search = FindSafeBoundary(
                         path, requestedSeconds,
-                        isStartBoundary ? BoundarySearchDirection::AtOrAfter
-                            : BoundarySearchDirection::AtOrBefore,
+                        BoundarySearchDirection::AtOrAfter,
                         g_cancelBoundary);
                     {
                         std::lock_guard<std::mutex> lock(g_boundaryMutex);
