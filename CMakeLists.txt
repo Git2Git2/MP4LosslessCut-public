@@ -17,6 +17,7 @@ find_package(FFMPEG REQUIRED)
 
 add_executable(MP4LosslessCut WIN32
     src/main.cpp
+    src/lossless_export.cpp
     src/media_probe.cpp
     src/access_unit_inspector.cpp
     src/boundary_search.cpp

@@ -12,6 +12,7 @@
 #include "audio_playback.h"
 #include "navigation_worker.h"
 #include "seek_preview_worker.h"
+#include "lossless_export.h"
 
 extern "C"
 {
@@ -57,6 +58,7 @@ namespace
     constexpr UINT kBoundarySearchCompletedMessage = WM_APP + 4;
     constexpr UINT kNavigationCompletedMessage = WM_APP + 5;
     constexpr UINT kSeekPreviewFrameMessage = WM_APP + 6;
+    constexpr UINT kSaveCompletedMessage = WM_APP + 7;
     constexpr wchar_t kWindowClass[] = L"MP4LosslessCutMainWindow";
     constexpr wchar_t kVideoWindowClass[] = L"MP4LosslessCutVideoWindow";
 
@@ -68,6 +70,8 @@ namespace
         VideoFrame firstFrame;
         double durationSeconds = 0.0;
     };
+
+    struct SaveWorkerResult { LosslessExportResult result; };
 
     struct BoundaryWorkerResult
     {
@@ -161,6 +165,9 @@ namespace
     std::mutex g_probeMutex;
     std::unique_ptr<ProbeResult> g_probeResult;
     bool g_isLoading = false;
+    bool g_isSaving = false;
+    std::thread g_saveThread;
+    std::atomic_bool g_cancelSave{ false };
 
     std::thread g_boundaryThread;
     std::atomic_bool g_cancelBoundary{ false };
@@ -308,13 +315,13 @@ namespace
 
         if (g_seekBar) InvalidateRect(g_seekBar, nullptr, FALSE);
         const bool canSetBoundary =
-            g_videoLoaded && !g_isLoading && !g_boundarySearchActive;
+            g_videoLoaded && !g_isLoading && !g_isSaving && !g_boundarySearchActive;
         if (g_setAButton) EnableWindow(g_setAButton, canSetBoundary);
         if (g_setBButton) EnableWindow(g_setBButton, canSetBoundary);
         if (g_seekBar)
             EnableWindow(g_seekBar,
-                g_videoLoaded && g_durationSeconds > 0.0 && !g_boundarySearchActive);
-        const bool canNavigate = g_videoLoaded && !g_isLoading && !g_boundarySearchActive;
+                g_videoLoaded && g_durationSeconds > 0.0 && !g_isSaving && !g_boundarySearchActive);
+        const bool canNavigate = g_videoLoaded && !g_isLoading && !g_isSaving && !g_boundarySearchActive;
         if (g_previousFrameButton) EnableWindow(g_previousFrameButton, canNavigate);
         if (g_nextFrameButton) EnableWindow(g_nextFrameButton, canNavigate);
         if (g_previousKeyframeButton) EnableWindow(g_previousKeyframeButton, canNavigate);
@@ -322,9 +329,10 @@ namespace
         if (g_lastFrameButton) EnableWindow(g_lastFrameButton, canNavigate);
         if (g_seekBar && g_navigationActive) EnableWindow(g_seekBar, FALSE);
         if (g_saveButton)
-            EnableWindow(g_saveButton,
-                g_videoLoaded && !g_isLoading && !g_boundarySearchActive &&
-                IsValidBoundaryInterval(g_boundaryA, g_boundaryB));
+            EnableWindow(g_saveButton, g_isSaving ||
+                (g_videoLoaded && !g_isLoading && !g_boundarySearchActive &&
+                IsValidBoundaryInterval(g_boundaryA, g_boundaryB)));
+        if (g_playButton) EnableWindow(g_playButton, g_videoLoaded && !g_isSaving && !g_isLoading);
     }
 
     void CancelBoundarySearch()
@@ -582,24 +590,61 @@ namespace
         if (g_statusLabel) MoveWindow(g_statusLabel, margin, 490, contentWidth, 24, TRUE);
     }
 
+    void StartLosslessSave(HWND window, const std::wstring& outputPath)
+    {
+        if (g_isSaving || g_sourcePath.empty() || !g_videoLoaded ||
+            !IsValidBoundaryInterval(g_boundaryA, g_boundaryB)) return;
+        StopSeekPreview(window);
+        CancelNavigation(window);
+        CancelPlaybackStartup(window);
+        g_playback.Stop();
+        g_audioPlayback.Stop();
+        DiscardQueuedPlaybackMessages(window);
+        g_playbackActive = false;
+        g_playbackPaused = false;
+        SetWindowTextW(g_playButton, L"再生");
+        g_isSaving = true;
+        g_cancelSave.store(false);
+        g_outputPath = outputPath;
+        DragAcceptFiles(window, FALSE);
+        SetWindowTextW(g_saveButton, L"キャンセル");
+        UpdateBoundaryUi();
+        SetStatusMessage(L"無劣化保存中です。保存ボタンでキャンセルできます。");
+        const std::wstring inputPath = g_sourcePath;
+        const BoundaryPoint startPoint = g_boundaryA;
+        const BoundaryPoint endPoint = g_boundaryB;
+        try {
+            g_saveThread = std::thread([window, inputPath, outputPath, startPoint, endPoint]() {
+                auto* completed = new SaveWorkerResult();
+                try {
+                    completed->result = SaveMp4Lossless(inputPath, outputPath,
+                        startPoint, endPoint, g_cancelSave);
+                } catch (...) {
+                    completed->result.error = L"保存中に予期しない内部エラーが発生しました。";
+                }
+                if (!PostMessageW(window, kSaveCompletedMessage, 0,
+                    reinterpret_cast<LPARAM>(completed))) delete completed;
+            });
+        } catch (...) {
+            g_isSaving = false;
+            DragAcceptFiles(window, TRUE);
+            SetWindowTextW(g_saveButton, L"保存");
+            SetStatusMessage(L"保存処理を開始できませんでした。");
+            UpdateBoundaryUi();
+        }
+    }
+
     void SelectOutputPath(HWND window)
     {
-        if (g_sourcePath.empty() || g_isLoading || !g_videoLoaded ||
-            !IsValidBoundaryInterval(g_boundaryA, g_boundaryB))
-            return;
-
+        if (g_sourcePath.empty() || g_isLoading || g_isSaving || !g_videoLoaded ||
+            !IsValidBoundaryInterval(g_boundaryA, g_boundaryB)) return;
         std::wstring baseName = FileNameOnly(g_sourcePath);
         const auto dot = baseName.find_last_of(L'.');
-        if (dot != std::wstring::npos)
-            baseName.resize(dot);
+        if (dot != std::wstring::npos) baseName.resize(dot);
         baseName += L"_cut.mp4";
-
         std::vector<wchar_t> fileBuffer(32768, L'\0');
         wcsncpy_s(fileBuffer.data(), fileBuffer.size(), baseName.c_str(), _TRUNCATE);
-
-        const wchar_t filter[] =
-            L"MP4 ファイル (*.mp4)\0*.mp4\0すべてのファイル (*.*)\0*.*\0\0";
-
+        const wchar_t filter[] = L"MP4 ファイル (*.mp4)\0*.mp4\0\0";
         OPENFILENAMEW dialog{};
         dialog.lStructSize = sizeof(dialog);
         dialog.hwndOwner = window;
@@ -608,15 +653,33 @@ namespace
         dialog.nMaxFile = static_cast<DWORD>(fileBuffer.size());
         dialog.lpstrDefExt = L"mp4";
         dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        dialog.lpstrTitle = L"保存先を指定";
-
-        if (GetSaveFileNameW(&dialog))
-        {
-            g_outputPath = fileBuffer.data();
-            SetWindowTextW(g_outputLabel,
-                (L"選択した保存先: " + g_outputPath +
-                 L"\r\n※ 現段階では保存処理はまだ行いません。").c_str());
+        dialog.lpstrTitle = L"保存先を指定（既存ファイルは上書きしません）";
+        if (GetSaveFileNameW(&dialog)) {
+            const std::wstring selected = fileBuffer.data();
+            if (GetFileAttributesW(selected.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                SetStatusMessage(L"同名のファイルが既に存在します。別の名前を指定してください。");
+                return;
+            }
+            StartLosslessSave(window, selected);
         }
+    }
+
+    void HandleSaveCompleted(HWND window, SaveWorkerResult* completed)
+    {
+        std::unique_ptr<SaveWorkerResult> owned(completed);
+        if (g_saveThread.joinable()) g_saveThread.join();
+        g_isSaving = false;
+        g_cancelSave.store(false);
+        DragAcceptFiles(window, TRUE);
+        SetWindowTextW(g_saveButton, L"保存");
+        if (owned && owned->result.success)
+            SetStatusMessage(L"無劣化保存が完了しました。");
+        else if (owned)
+            SetStatusMessage(owned->result.error.empty()
+                ? L"保存に失敗しました。" : owned->result.error.c_str());
+        else
+            SetStatusMessage(L"保存結果を受け取れませんでした。");
+        UpdateBoundaryUi();
     }
 
     void CancelPlaybackStartup(HWND window)
@@ -958,10 +1021,10 @@ namespace
 
     void HandleDroppedFiles(HWND window, HDROP drop)
     {
-        if (g_isLoading)
+        if (g_isLoading || g_isSaving)
         {
             DragFinish(drop);
-            MessageBoxW(window, L"現在のMP4を解析中です。完了後にもう一度ドロップしてください。",
+            MessageBoxW(window, g_isSaving ? L"保存中は新しいファイルを読み込めません。" : L"現在のMP4を解析中です。完了後にもう一度ドロップしてください。",
                 L"MP4LosslessCut", MB_OK | MB_ICONINFORMATION);
             return;
         }
@@ -1327,6 +1390,9 @@ namespace
         case kSeekPreviewFrameMessage:
             HandleSeekPreviewFrame(reinterpret_cast<SeekPreviewResult*>(lParam));
             return 0;
+        case kSaveCompletedMessage:
+            HandleSaveCompleted(window, reinterpret_cast<SaveWorkerResult*>(lParam));
+            return 0;
         case kPlaybackEndedMessage: {
             const double finalSeconds = CurrentPlaybackPositionSeconds();
             CancelPlaybackStartup(window);
@@ -1446,7 +1512,11 @@ namespace
             }
             if (LOWORD(wParam) == kSaveButtonId && HIWORD(wParam) == BN_CLICKED)
             {
-                SelectOutputPath(window);
+                if (g_isSaving) {
+                    g_cancelSave.store(true);
+                    EnableWindow(g_saveButton, FALSE);
+                    SetStatusMessage(L"保存のキャンセル処理中です。");
+                } else SelectOutputPath(window);
                 return 0;
             }
             break;
@@ -1485,6 +1555,8 @@ namespace
             g_playback.Stop();
             g_audioPlayback.Stop();
         DiscardQueuedPlaybackMessages(window);
+            g_cancelSave.store(true);
+            if (g_saveThread.joinable()) g_saveThread.join();
             g_cancelProbe.store(true);
             if (g_probeThread.joinable())
                 g_probeThread.join();
