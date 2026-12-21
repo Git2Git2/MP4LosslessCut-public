@@ -10,7 +10,7 @@ It performs:
 3. CTest execution with failure output enabled.
 4. Runtime dependency inspection to detect dynamic MSVC runtime dependencies.
 
-The workflow does not upload build artifacts.
+The workflow uploads the verified Windows x64 ZIP as a GitHub Actions artifact with a one-day retention period. Artifacts in a public repository are publicly accessible while retained.
 
 ## Native test targets
 
