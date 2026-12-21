@@ -272,7 +272,6 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
     } startup{ startGate_ };
 
     try {
-    AudioDiagnostic(L"worker started");
     ComApartment apartment;
     if (!apartment.Ready()) { AudioDiagnostic(L"COM initialization failed"); return; }
 
@@ -287,8 +286,7 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
 
     const int audioIndex = av_find_best_stream(format.value, AVMEDIA_TYPE_AUDIO,
         -1, -1, nullptr, 0);
-    if (audioIndex < 0) { AudioDiagnostic(L"no audio stream; video-only playback"); return; }
-    AudioDiagnostic(L"audio stream found");
+    if (audioIndex < 0) return;
     AVStream* stream = format.value->streams[audioIndex];
     if (startSeconds > 0.0) {
         const int64_t target = static_cast<int64_t>(startSeconds * AV_TIME_BASE);
@@ -321,7 +319,6 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
         if (audioEvent) CloseHandle(audioEvent);
         return;
     }
-    AudioDiagnostic(L"WASAPI initialized");
 
     AVSampleFormat outputFormat{};
     if (!GetOutputSampleFormat(mixFormat, outputFormat) ||
@@ -389,7 +386,6 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
         }
     };
 
-    AudioDiagnostic(L"audio decode and output started");
     while (!stopping_.load()) {
         if (paused_.load()) {
             if (clientStarted && !clientPaused) {
@@ -499,7 +495,6 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
 
     clockActive_.store(false);
     if (clientStarted) audioClient->Stop();
-    AudioDiagnostic(stopping_.load() ? L"playback stopped" : L"audio playback finished");
     if (audioEvent) CloseHandle(audioEvent);
     if (mixFormat) CoTaskMemFree(mixFormat);
     } catch (const std::exception&) {
