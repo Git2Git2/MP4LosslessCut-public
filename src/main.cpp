@@ -410,7 +410,7 @@ namespace
         }
         g_playback.SetPositionSeconds(owned->seconds);
         UpdateTimelineUi(owned->seconds);
-        SetStatusMessage( L"選択したフレームで一時停止しています。")
+        SetStatusMessage( L"選択したフレームで一時停止しています。");
         UpdateBoundaryUi();
     }
 
