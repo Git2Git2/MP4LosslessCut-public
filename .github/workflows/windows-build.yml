@@ -199,12 +199,14 @@ jobs:
           $buildLog = $buildLogs | Select-Object -First 1
           Copy-Item $buildLog.FullName (Join-Path $sourceDir "vcpkg-ffmpeg-build.log")
 
+          # Check the generated configuration and actual build command, not the
+          # complete vcpkg port recipe. The recipe contains conditional branches
+          # for optional GPL/nonfree/version3 features that are not enabled here.
           $verificationText = (Get-Content -LiteralPath $configLog -Raw) +
             (Get-Content -LiteralPath $buildScript -Raw) +
-            (Get-Content -LiteralPath $buildLog.FullName -Raw) +
-            (Get-Content -LiteralPath (Join-Path $vcpkgFfmpegPort "portfile.cmake") -Raw)
-          if ($verificationText -match '(?i)--enable-gpl|--enable-nonfree|--enable-version3') {
-            throw "The FFmpeg build materials contain a GPL, nonfree, or LGPLv3-enabling option."
+            (Get-Content -LiteralPath $buildLog.FullName -Raw)
+          if ($verificationText -match '(?im)(^|[\s"''])--enable-(gpl|nonfree|version3)(?=\s|$|"|'')') {
+            throw "The generated FFmpeg configuration or build command enables a GPL, nonfree, or LGPLv3 option."
           }
           if ($verificationText -notmatch '(?i)--enable-shared' -or $verificationText -notmatch '(?i)--disable-static') {
             throw "The FFmpeg configure/build materials do not confirm shared-library-only output."
