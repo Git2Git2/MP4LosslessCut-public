@@ -44,6 +44,7 @@ namespace
     constexpr int kPreviousKeyframeButtonId = 1008;
     constexpr int kNextKeyframeButtonId = 1009;
     constexpr int kLastFrameButtonId = 1010;
+    constexpr UINT kLicenseInfoCommand = 0x1FF0;
     constexpr UINT_PTR kUiTimerId = 1;
     constexpr UINT_PTR kNavigationRepeatTimerId = 2;
     constexpr UINT_PTR kSeekPreviewTimerId = 3;
@@ -1191,6 +1192,12 @@ namespace
         {
         case WM_CREATE:
         {
+            HMENU systemMenu = GetSystemMenu(window, FALSE);
+            if (systemMenu) {
+                AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(systemMenu, MF_STRING, kLicenseInfoCommand, L"ライセンス情報");
+            }
+
             g_backgroundBrush = CreateSolidBrush(RGB(0, 0, 0));
             HINSTANCE instance = reinterpret_cast<LPCREATESTRUCTW>(lParam)->hInstance;
 
@@ -1401,6 +1408,17 @@ namespace
                 SetWindowTextW(g_timeLabel, timeText);
             }
             return 0;
+        case WM_SYSCOMMAND:
+            if ((wParam & 0xFFF0) == kLicenseInfoCommand) {
+                MessageBoxW(window,
+                    L"このソフトウェアはFFmpegのライブラリを使用しています。\\n"
+                    L"FFmpegはGNU Lesser General Public License (LGPL) version 2.1 or laterでライセンスされています。\\n"
+                    L"ライセンス本文、対応するソースコード、パッチおよびビルド情報は、配布ZIP内の licenses\\\\ffmpeg-source フォルダーに含まれます。\\n"
+                    L"FFmpeg: https://ffmpeg.org/",
+                    L"ライセンス情報", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            break;
         case WM_COMMAND:
             if (LOWORD(wParam) == kSetAButtonId && HIWORD(wParam) == BN_CLICKED) {
                 StartBoundarySearch(window, true);
