@@ -1,10 +1,11 @@
 diff --git a/ports/ffmpeg/portfile.cmake b/ports/ffmpeg/portfile.cmake
 --- a/ports/ffmpeg/portfile.cmake
 +++ b/ports/ffmpeg/portfile.cmake
-@@ -818,6 +818,7 @@
+@@ -818,6 +818,8 @@
  set(OPTIONS "${OPTIONS} --pkg-config=\"${PKGCONFIG}\"")
  if(VCPKG_LIBRARY_LINKAGE STREQUAL "static")
      set(OPTIONS "${OPTIONS} --pkg-config-flags=--static")
  endif()
++# This application only decodes; keep FFmpeg encoders out of the build.
 +string(APPEND OPTIONS " --disable-encoders")
  message(STATUS "Building Options: ${OPTIONS}")
