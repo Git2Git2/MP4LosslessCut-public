@@ -305,7 +305,11 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         if (slot == 0) {
             if (packet.packet->pts == AV_NOPTS_VALUE) { result.error = L"映像パケットのPTSを確認できません。"; break; }
             if (!started) {
-                if (packet.packet->pts != start.pts || !(packet.packet->flags & AV_PKT_FLAG_KEY)) {
+                if (packet.packet->pts == start.pts && !(packet.packet->flags & AV_PKT_FLAG_KEY)) {
+                    result.error = L"A地点はIDRフレームではないため、現在の方式では無劣化カットできません。A地点は変更せず保存を中止しました。";
+                    break;
+                }
+                if (packet.packet->pts != start.pts) {
                     av_packet_unref(packet.packet); continue;
                 }
                 const auto check = InspectMp4VideoPacket(in->codecpar, packet.packet);
@@ -313,7 +317,11 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
                     result.error = L"A地点のIDRパケットを再確認できません。"; break;
                 }
                 started = true;
-            } else if (packet.packet->pts == end.pts && (packet.packet->flags & AV_PKT_FLAG_KEY)) {
+            } else if (packet.packet->pts == end.pts) {
+                if (!(packet.packet->flags & AV_PKT_FLAG_KEY)) {
+                    result.error = L"B地点はIDRフレームではないため、現在の方式では無劣化カットできません。B地点は変更せず保存を中止しました。";
+                    break;
+                }
                 const auto check = InspectMp4VideoPacket(in->codecpar, packet.packet);
                 if (!check.valid || !check.singleAccessUnit || !check.approvedIdr) {
                     result.error = L"B地点のIDRパケットを再確認できません。"; break;
@@ -345,8 +353,10 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     }
 
     if (cancelled.load()) result.cancelled = true;
-    if (!result.cancelled && result.error.empty() && !foundEnd)
-        result.error = L"B地点のIDRパケットまで到達できませんでした。";
+    if (!result.cancelled && result.error.empty() && !started)
+        result.error = L"A地点と一致する安全なIDRパケットがありません。A地点は変更せず保存を中止しました。";
+    if (!result.cancelled && result.error.empty() && started && !foundEnd)
+        result.error = L"B地点と一致する安全なIDRパケットがありません。B地点は変更せず保存を中止しました。";
     if (!result.cancelled && result.error.empty() && (!started || !videoPackets))
         result.error = L"保存対象の映像パケットがありません。";
     if (!result.cancelled && result.error.empty() && audioIndex >= 0 && !audioPackets)

@@ -101,6 +101,7 @@ namespace
     bool g_videoLoaded = false;
     BoundaryPoint g_boundaryA;
     BoundaryPoint g_boundaryB;
+    BoundaryPoint g_displayedFramePoint;
     bool g_seekDragging = false;
     bool g_seekCommitHandled = false;
     SeekPreviewWorker g_seekPreviewWorker;
@@ -136,8 +137,8 @@ namespace
             L"MP4を解析しています...",
             L"A境界を検索しています...",
             L"B境界を検索しています...",
-            L"A境界を設定しました。表示時刻は実際に採用されたIDR境界です。",
-            L"B境界を設定しました。Bは終了位置として含まれません。"
+            L"A地点を設定しました。",
+            L"B地点を設定しました。"
         };
         if (!message || !*message) {
             SetWindowTextW(g_statusLabel, L"");
@@ -322,7 +323,7 @@ namespace
 
         if (g_seekBar) InvalidateRect(g_seekBar, nullptr, FALSE);
         const bool canSetBoundary =
-            g_videoLoaded && !g_isLoading && !g_isSaving && !g_boundarySearchActive;
+            g_videoLoaded && !g_isLoading && !g_isSaving && !g_boundarySearchActive && g_displayedFramePoint.valid;
         if (g_setAButton) EnableWindow(g_setAButton, canSetBoundary);
         if (g_setBButton) EnableWindow(g_setBButton, canSetBoundary);
         if (g_seekBar)
@@ -439,9 +440,30 @@ namespace
             return;
         }
         g_playback.SetPositionSeconds(owned->seconds);
+        g_displayedFramePoint = BoundaryPoint{};
+        if (owned->frame.timestampValid) {
+            g_displayedFramePoint.valid = true;
+            g_displayedFramePoint.pts = owned->frame.pts;
+            g_displayedFramePoint.timeBase = AVRational{ owned->frame.timeBaseNum, owned->frame.timeBaseDen };
+            g_displayedFramePoint.seconds = owned->frame.seconds;
+        }
         UpdateTimelineUi(owned->seconds);
         SetStatusMessage( L"選択したフレームで一時停止しています。");
         UpdateBoundaryUi();
+    }
+
+    void SetBoundaryFromDisplayedFrame(bool isStartBoundary)
+    {
+        if (!g_videoLoaded || g_isLoading || g_isSaving || !g_displayedFramePoint.valid)
+            return;
+        if (isStartBoundary)
+            g_boundaryA = g_displayedFramePoint;
+        else
+            g_boundaryB = g_displayedFramePoint;
+        SetStatusMessage(isStartBoundary ? L"A地点を設定しました。" : L"B地点を設定しました。B地点のフレームは出力に含まれません。");
+        UpdateBoundaryUi();
+        if (g_boundaryA.valid && g_boundaryB.valid && !IsValidBoundaryInterval(g_boundaryA, g_boundaryB))
+            SetStatusMessage(L"A地点はB地点より前に設定してください。");
     }
 
     void StartBoundarySearch(HWND window, bool isStartBoundary)
@@ -828,6 +850,13 @@ namespace
         }
 
         g_playback.SetPositionSeconds(owned->seconds);
+        g_displayedFramePoint = BoundaryPoint{};
+        if (owned->frame.timestampValid) {
+            g_displayedFramePoint.valid = true;
+            g_displayedFramePoint.pts = owned->frame.pts;
+            g_displayedFramePoint.timeBase = AVRational{ owned->frame.timeBaseNum, owned->frame.timeBaseDen };
+            g_displayedFramePoint.seconds = owned->frame.seconds;
+        }
         const auto whole = static_cast<std::int64_t>(owned->seconds);
         const auto total = static_cast<std::int64_t>(g_durationSeconds);
         wchar_t timeText[96]{};
@@ -881,6 +910,9 @@ namespace
 
     void StartProbe(HWND window, const std::wstring& path)
     {
+        g_boundaryA = BoundaryPoint{};
+        g_boundaryB = BoundaryPoint{};
+        g_displayedFramePoint = BoundaryPoint{};
         StopSeekPreview(window);
         g_seekDragging = false;
         if (g_probeThread.joinable())
@@ -955,7 +987,14 @@ namespace
             SetStatusMessage(L"");
             g_durationSeconds = result->durationSeconds;
             g_videoLoaded = true;
-            UpdateTimelineUi(0.0);
+            g_displayedFramePoint = BoundaryPoint{};
+            if (result->firstFrame.timestampValid) {
+                g_displayedFramePoint.valid = true;
+                g_displayedFramePoint.pts = result->firstFrame.pts;
+                g_displayedFramePoint.timeBase = AVRational{ result->firstFrame.timeBaseNum, result->firstFrame.timeBaseDen };
+                g_displayedFramePoint.seconds = result->firstFrame.seconds;
+            }
+            UpdateTimelineUi(result->firstFrame.seconds);
             UpdateBoundaryUi();
             EnableWindow(g_playButton, TRUE);
         }
@@ -979,8 +1018,14 @@ namespace
         const VideoFrameView* frame = g_playback.PendingFrameView();
         if (frame) {
             std::wstring error;
-            if (!g_videoRenderer.SetFrame(*frame, error))
+            if (!g_videoRenderer.SetFrame(*frame, error)) {
                 SetStatusMessage(error.c_str());
+            } else if (frame->timestampValid) {
+                g_displayedFramePoint.valid = true;
+                g_displayedFramePoint.pts = frame->pts;
+                g_displayedFramePoint.timeBase = AVRational{ frame->timeBaseNum, frame->timeBaseDen };
+                g_displayedFramePoint.seconds = frame->seconds;
+            }
         }
         // SetFrame's UpdateSubresource calls have consumed the source pointers.
         // Only now may the playback worker unref and reuse its AVFrame storage.
@@ -1502,11 +1547,11 @@ namespace
             break;
         case WM_COMMAND:
             if (LOWORD(wParam) == kSetAButtonId && HIWORD(wParam) == BN_CLICKED) {
-                StartBoundarySearch(window, true);
+                SetBoundaryFromDisplayedFrame(true);
                 return 0;
             }
             if (LOWORD(wParam) == kSetBButtonId && HIWORD(wParam) == BN_CLICKED) {
-                StartBoundarySearch(window, false);
+                SetBoundaryFromDisplayedFrame(false);
                 return 0;
             }
             if (LOWORD(wParam) == kPlayButtonId && HIWORD(wParam) == BN_CLICKED) {

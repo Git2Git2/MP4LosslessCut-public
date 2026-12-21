@@ -190,6 +190,15 @@ namespace
             }
             outputFrame.width = width;
             outputFrame.height = height;
+            const std::int64_t framePts = frame.frame->best_effort_timestamp;
+            outputFrame.timestampValid = framePts != AV_NOPTS_VALUE && stream->time_base.num > 0 && stream->time_base.den > 0;
+            if (outputFrame.timestampValid) {
+                const std::int64_t origin = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
+                outputFrame.pts = framePts;
+                outputFrame.timeBaseNum = stream->time_base.num;
+                outputFrame.timeBaseDen = stream->time_base.den;
+                outputFrame.seconds = static_cast<double>(framePts - origin) * av_q2d(stream->time_base);
+            }
             outputFrame.fullRange = format == AV_PIX_FMT_YUVJ420P ||
                 frame.frame->color_range == AVCOL_RANGE_JPEG;
             outputFrame.bt709 = frame.frame->colorspace == AVCOL_SPC_BT709 ||

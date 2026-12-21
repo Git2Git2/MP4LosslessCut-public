@@ -346,6 +346,11 @@ void SeekPreviewWorker::Run(std::wstring path)
             if (copied) {
                 result->serial = serial;
                 result->seconds = static_cast<double>(cursorUs) / AV_TIME_BASE;
+                result->frame.pts = lastFrame->best_effort_timestamp;
+                result->frame.timestampValid = result->frame.pts != AV_NOPTS_VALUE;
+                result->frame.timeBaseNum = stream->time_base.num;
+                result->frame.timeBaseDen = stream->time_base.den;
+                result->frame.seconds = result->seconds;
                 if (!cancelActive_.load() && !stopping_.load()) {
                     SeekPreviewResult* raw = result.release();
                     if (!PostMessageW(notifyWindow_, message_, 0,
@@ -424,6 +429,11 @@ void SeekPreviewWorker::Run(std::wstring path)
                             if (copied) {
                                 result->serial = serial;
                                 result->seconds = static_cast<double>(selectedUs) / AV_TIME_BASE;
+                                result->frame.pts = selectedFrame->best_effort_timestamp;
+                                result->frame.timestampValid = result->frame.pts != AV_NOPTS_VALUE;
+                                result->frame.timeBaseNum = stream->time_base.num;
+                                result->frame.timeBaseDen = stream->time_base.den;
+                                result->frame.seconds = result->seconds;
                                 found = true;
                                 if (!cancelActive_.load() && !stopping_.load()) {
                                     SeekPreviewResult* raw = result.release();
@@ -533,6 +543,11 @@ void SeekPreviewWorker::Run(std::wstring path)
                             if (copied) {
                                 result->serial = serial;
                                 result->seconds = static_cast<double>(selectedUs) / AV_TIME_BASE;
+                                result->frame.pts = selectedFrame->best_effort_timestamp;
+                                result->frame.timestampValid = result->frame.pts != AV_NOPTS_VALUE;
+                                result->frame.timeBaseNum = stream->time_base.num;
+                                result->frame.timeBaseDen = stream->time_base.den;
+                                result->frame.seconds = result->seconds;
                                 if (!cancelActive_.load()) {
                                     SeekPreviewResult* raw = result.release();
                                     if (!PostMessageW(notifyWindow_, message_, 0,

@@ -270,6 +270,7 @@ void NavigationWorker::Run(std::wstring path, double currentSeconds,
                                             return false;
                                         }
                                         selectedUs = frameUs;
+                                        result->frame.pts = pts;
                                         selected = true;
                                         return true;
                                     }
@@ -282,6 +283,7 @@ void NavigationWorker::Run(std::wstring path, double currentSeconds,
                                                 return false;
                                             }
                                             selectedUs = frameUs;
+                                            result->frame.pts = pts;
                                             selected = true;
                                         }
                                         return true;
@@ -292,6 +294,7 @@ void NavigationWorker::Run(std::wstring path, double currentSeconds,
                                             return false;
                                         }
                                         selectedUs = frameUs;
+                                        result->frame.pts = pts;
                                         selected = true;
                                         return false;
                                     }
@@ -377,8 +380,11 @@ void NavigationWorker::Run(std::wstring path, double currentSeconds,
                                     }
                                 } else if (result->error.empty()) {
                                     result->success = true;
-                                    result->seconds = static_cast<double>(selectedUs) /
-                                        static_cast<double>(AV_TIME_BASE);
+                                    result->seconds = static_cast<double>(selectedUs) / static_cast<double>(AV_TIME_BASE);
+                                    result->frame.timestampValid = result->frame.pts != AV_NOPTS_VALUE;
+                                    result->frame.timeBaseNum = stream->time_base.num;
+                                    result->frame.timeBaseDen = stream->time_base.den;
+                                    result->frame.seconds = result->seconds;
                                 }
                             }
                             }

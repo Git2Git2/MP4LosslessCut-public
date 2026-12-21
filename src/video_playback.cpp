@@ -200,6 +200,13 @@ void VideoPlayback::Run(std::wstring path, double startSeconds)
         VideoFrameView& output = currentFrameView_;
         output.width = width;
         output.height = height;
+        output.timestampValid = pts != AV_NOPTS_VALUE && stream->time_base.num > 0 && stream->time_base.den > 0;
+        if (output.timestampValid) {
+            output.pts = pts;
+            output.timeBaseNum = stream->time_base.num;
+            output.timeBaseDen = stream->time_base.den;
+            output.seconds = displayedSeconds;
+        }
         output.fullRange = format == AV_PIX_FMT_YUVJ420P ||
             decoded->color_range == AVCOL_RANGE_JPEG;
         output.bt709 = decoded->colorspace == AVCOL_SPC_BT709 ||

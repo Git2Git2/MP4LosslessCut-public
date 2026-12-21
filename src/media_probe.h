@@ -10,6 +10,11 @@ struct VideoFrame
     int height = 0;
     bool fullRange = false;
     bool bt709 = false;
+    bool timestampValid = false;
+    std::int64_t pts = 0;
+    int timeBaseNum = 0;
+    int timeBaseDen = 1;
+    double seconds = 0.0;
     std::vector<uint8_t> y;
     std::vector<uint8_t> u;
     std::vector<uint8_t> v;
@@ -23,6 +28,11 @@ struct VideoFrameView
     int height = 0;
     bool fullRange = false;
     bool bt709 = false;
+    bool timestampValid = false;
+    std::int64_t pts = 0;
+    int timeBaseNum = 0;
+    int timeBaseDen = 1;
+    double seconds = 0.0;
     const uint8_t* planes[3]{};
     int strides[3]{};
 };
