@@ -13,7 +13,6 @@ extern "C" {
 }
 
 #include <algorithm>
-#include <chrono>
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
@@ -25,17 +24,6 @@ extern "C" {
 
 namespace
 {
-    std::uint64_t SteadyNowNs()
-    {
-        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-    }
-
-    double ElapsedMs(std::uint64_t startNs)
-    {
-        return startNs == 0 ? 0.0 : static_cast<double>(SteadyNowNs() - startNs) / 1000000.0;
-    }
-
     struct PreviewInterruptContext
     {
         const std::atomic_bool* stopping = nullptr;
@@ -126,7 +114,6 @@ namespace
     struct PreviewHardwareState
     {
         AVPixelFormat pixelFormat = AV_PIX_FMT_NONE;
-        bool selected = false;
     };
 
     AVPixelFormat SelectPreviewHardwareFormat(AVCodecContext* context,
@@ -136,7 +123,6 @@ namespace
         if (state && formats) {
             for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format) {
                 if (*format == state->pixelFormat) {
-                    state->selected = true;
                     return *format;
                 }
             }
@@ -193,8 +179,6 @@ void SeekPreviewWorker::Request(double seconds, std::uint64_t serial, bool inter
         std::lock_guard<std::mutex> lock(mutex_);
         requestedSeconds_ = target;
         requestedSerial_ = serial;
-        requestedAtNs_ = SteadyNowNs();
-        requestedDiagnostic_ = interruptActive;
         pending_ = true;
     }
     latestSerial_.store(serial);
@@ -254,7 +238,6 @@ void SeekPreviewWorker::Run(std::wstring path)
             if (av_hwdevice_ctx_create(&hardwareDevice, AV_HWDEVICE_TYPE_D3D11VA,
                 nullptr, nullptr, 0) < 0) {
                 hardwareState.pixelFormat = AV_PIX_FMT_NONE;
-                hardwareState.selected = false;
                 hardwareDevice = nullptr;
             }
             break;
@@ -287,7 +270,6 @@ void SeekPreviewWorker::Run(std::wstring path)
         avcodec_free_context(&codec.value);
         codec.value = avcodec_alloc_context3(decoder);
         hardwareState.pixelFormat = AV_PIX_FMT_NONE;
-        hardwareState.selected = false;
         if (codec.value &&
             avcodec_parameters_to_context(codec.value, stream->codecpar) >= 0) {
             codec.value->pkt_timebase = stream->time_base;
@@ -313,16 +295,12 @@ void SeekPreviewWorker::Run(std::wstring path)
     while (!stopping_.load()) {
         double targetSeconds = 0.0;
         std::uint64_t serial = 0;
-        std::uint64_t requestStartedNs = 0;
-        bool diagnosticClick = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             condition_.wait(lock, [&] { return stopping_.load() || pending_; });
             if (stopping_.load()) break;
             targetSeconds = requestedSeconds_;
             serial = requestedSerial_;
-            requestStartedNs = requestedAtNs_;
-            diagnosticClick = requestedDiagnostic_;
             pending_ = false;
         }
         activeTargetSeconds_.store(targetSeconds);
@@ -337,10 +315,6 @@ void SeekPreviewWorker::Run(std::wstring path)
         const std::int64_t targetUs = static_cast<std::int64_t>(targetWide);
         const std::int64_t targetTimestamp = origin +
             av_rescale_q(targetUs, AV_TIME_BASE_Q, stream->time_base);
-        double seekMs = 0.0;
-        double decodeMs = 0.0;
-        double copyMs = 0.0;
-        std::uint64_t framesDecoded = 0;
         std::int64_t lastFrameUs = cursorUs;
         bool haveLast = decoderPositionValid;
 
@@ -350,10 +324,8 @@ void SeekPreviewWorker::Run(std::wstring path)
         const bool largeForwardJump = decoderPositionValid &&
             targetUs > cursorUs && targetUs - cursorUs > kForwardDecodeReuseLimitUs;
         if (!decoderPositionValid || targetUs < cursorUs || largeForwardJump) {
-            const std::uint64_t seekStartedNs = SteadyNowNs();
             const int seekResult = av_seek_frame(format.value, videoIndex, targetTimestamp,
                 AVSEEK_FLAG_BACKWARD);
-            seekMs = ElapsedMs(seekStartedNs);
             if (seekResult < 0) {
                 requestActive_.store(false);
                 av_packet_unref(packet);
@@ -366,19 +338,10 @@ void SeekPreviewWorker::Run(std::wstring path)
             haveLast = false;
             decoderPositionValid = false;
         } else if (targetUs == cursorUs && haveLast) {
-            const std::uint64_t copyStartedNs = SteadyNowNs();
             auto result = std::unique_ptr<SeekPreviewResult>(
                 new (std::nothrow) SeekPreviewResult());
             const bool copied = result && CopyPreviewFrameForDecoder(lastFrame, transferFrame, hardwareState.pixelFormat, result->frame);
-            copyMs = ElapsedMs(copyStartedNs);
             if (copied) {
-                result->requestStartedNs = requestStartedNs;
-                result->diagnosticClick = diagnosticClick;
-                result->hardwareAccelerated = hardwareState.selected;
-                result->seekMs = seekMs;
-                result->decodeMs = 0.0;
-                result->copyMs = copyMs;
-                result->framesDecoded = 0;
                 result->serial = serial;
                 result->seconds = static_cast<double>(cursorUs) / AV_TIME_BASE;
                 if (!cancelActive_.load() && !stopping_.load()) {
@@ -392,7 +355,6 @@ void SeekPreviewWorker::Run(std::wstring path)
             continue;
         }
         bool found = false;
-        const std::uint64_t decodeStartedNs = SteadyNowNs();
 
         while (!stopping_.load() && !cancelActive_.load() &&
             av_read_frame(format.value, packet) >= 0) {
@@ -406,7 +368,6 @@ void SeekPreviewWorker::Run(std::wstring path)
                         const int receive = avcodec_receive_frame(codec.value, frame);
                         if (receive == AVERROR(EAGAIN) || receive == AVERROR_EOF) break;
                         if (receive < 0) { stopDecode = true; break; }
-                        ++framesDecoded;
                         const std::int64_t pts = frame->best_effort_timestamp;
                         if (pts == AV_NOPTS_VALUE) {
                             av_frame_unref(frame);
@@ -424,20 +385,10 @@ void SeekPreviewWorker::Run(std::wstring path)
                                 selectedFrame = lastFrame;
                                 selectedUs = lastFrameUs;
                             }
-                            decodeMs = ElapsedMs(decodeStartedNs);
-                            const std::uint64_t copyStartedNs = SteadyNowNs();
                             auto result = std::unique_ptr<SeekPreviewResult>(
                                 new (std::nothrow) SeekPreviewResult());
                             const bool copied = result && CopyPreviewFrameForDecoder(selectedFrame, transferFrame, hardwareState.pixelFormat, result->frame);
-                            copyMs = ElapsedMs(copyStartedNs);
                             if (copied) {
-                                result->requestStartedNs = requestStartedNs;
-                                result->diagnosticClick = diagnosticClick;
-                                result->hardwareAccelerated = hardwareState.selected;
-                                result->seekMs = seekMs;
-                                result->decodeMs = decodeMs;
-                                result->copyMs = copyMs;
-                                result->framesDecoded = framesDecoded;
                                 result->serial = serial;
                                 result->seconds = static_cast<double>(selectedUs) / AV_TIME_BASE;
                                 found = true;
@@ -503,7 +454,6 @@ void SeekPreviewWorker::Run(std::wstring path)
                     if (receive == AVERROR(EAGAIN) || receive == AVERROR_EOF)
                         break;
                     if (receive < 0) break;
-                    ++framesDecoded;
                     const std::int64_t pts = frame->best_effort_timestamp;
                     if (pts != AV_NOPTS_VALUE) {
                         const std::int64_t frameUs =
@@ -517,20 +467,10 @@ void SeekPreviewWorker::Run(std::wstring path)
                                 selectedFrame = lastFrame;
                                 selectedUs = lastFrameUs;
                             }
-                            decodeMs = ElapsedMs(decodeStartedNs);
-                            const std::uint64_t copyStartedNs = SteadyNowNs();
                             auto result = std::unique_ptr<SeekPreviewResult>(
                                 new (std::nothrow) SeekPreviewResult());
                             const bool copied = result && CopyPreviewFrameForDecoder(selectedFrame, transferFrame, hardwareState.pixelFormat, result->frame);
-                            copyMs = ElapsedMs(copyStartedNs);
                             if (copied) {
-                                result->requestStartedNs = requestStartedNs;
-                                result->diagnosticClick = diagnosticClick;
-                                result->hardwareAccelerated = hardwareState.selected;
-                                result->seekMs = seekMs;
-                                result->decodeMs = decodeMs;
-                                result->copyMs = copyMs;
-                                result->framesDecoded = framesDecoded;
                                 result->serial = serial;
                                 result->seconds = static_cast<double>(selectedUs) / AV_TIME_BASE;
                                 if (!cancelActive_.load()) {
@@ -564,20 +504,10 @@ void SeekPreviewWorker::Run(std::wstring path)
 
         if (!found && haveLast && !stopping_.load() && !cancelActive_.load() &&
             latestSerial_.load() == serial) {
-            decodeMs = ElapsedMs(decodeStartedNs);
-            const std::uint64_t copyStartedNs = SteadyNowNs();
             auto result = std::unique_ptr<SeekPreviewResult>(
                 new (std::nothrow) SeekPreviewResult());
             const bool copied = result && CopyPreviewFrameForDecoder(lastFrame, transferFrame, hardwareState.pixelFormat, result->frame);
-            copyMs = ElapsedMs(copyStartedNs);
             if (copied) {
-                result->requestStartedNs = requestStartedNs;
-                result->diagnosticClick = diagnosticClick;
-                                result->hardwareAccelerated = hardwareState.selected;
-                result->seekMs = seekMs;
-                result->decodeMs = decodeMs;
-                result->copyMs = copyMs;
-                result->framesDecoded = framesDecoded;
                 const std::int64_t pts = lastFrame->best_effort_timestamp;
                 result->serial = serial;
                 result->seconds = pts == AV_NOPTS_VALUE ? targetSeconds :
