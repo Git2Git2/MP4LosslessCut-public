@@ -1,0 +1,16 @@
+{
+  "name": "mp4losslesscut",
+  "version-string": "0.2.0",
+  "builtin-baseline": "383f2d8161f32597e5f61ee3685283cefd5d48cd",
+  "dependencies": [
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec",
+        "avformat",
+        "swresample"
+      ]
+    }
+  ]
+}

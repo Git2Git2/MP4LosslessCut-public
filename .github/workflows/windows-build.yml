@@ -1,0 +1,81 @@
+name: Windows x64 build and tests
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: '383f2d8161f32597e5f61ee3685283cefd5d48cd'
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_TARGET_TRIPLET=x64-windows-staticcrt" `
+            "-DVCPKG_OVERLAY_TRIPLETS=$env:GITHUB_WORKSPACE/triplets"
+
+      - name: Build Release
+        run: cmake --build build --config Release --parallel
+
+      - name: Run native tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify runtime dependencies
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe was not found."
+          }
+
+          $vsInstall = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vsInstall) {
+            throw "Visual Studio installation was not found."
+          }
+
+          $dumpbinRoot = Join-Path $vsInstall "VC/Tools/MSVC"
+          $dumpbin = Get-ChildItem -Path $dumpbinRoot -Filter dumpbin.exe -Recurse |
+            Sort-Object FullName |
+            Select-Object -Last 1
+
+          if (-not $dumpbin) {
+            throw "dumpbin.exe was not found."
+          }
+
+          $ffmpegBin = "build/vcpkg_installed/x64-windows-staticcrt/bin"
+          $dlls = Get-ChildItem -Path $ffmpegBin -Filter *.dll -File
+          if (-not $dlls) {
+            throw "FFmpeg runtime DLLs were not found."
+          }
+
+          $binaries = @((Resolve-Path "build/Release/MP4LosslessCut.exe").Path) + @($dlls | ForEach-Object { $_.FullName })
+          foreach ($binary in $binaries) {
+            Write-Host "Inspecting $binary"
+            $dependencies = & $dumpbin.FullName /dependents $binary
+            if ($LASTEXITCODE -ne 0) {
+              throw "Dependency inspection failed for $binary"
+            }
+            $dependencies | ForEach-Object { Write-Host $_ }
+            if ($dependencies -match '(?i)(VCRUNTIME140|MSVCP140)') {
+              throw "A binary still depends on a Visual C++ runtime DLL: $binary"
+            }
+          }
+
+          Write-Host "No dynamic MSVC runtime dependency detected."
