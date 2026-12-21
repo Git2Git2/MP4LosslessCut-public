@@ -272,34 +272,81 @@ void VideoPlayback::Run(std::wstring path, double startSeconds)
         return !stopping_.load();
     };
 
+    auto drainDecoder = [&](bool& reachedEof) -> bool {
+        reachedEof = false;
+        while (!stopping_.load()) {
+            result = avcodec_receive_frame(codec, frame);
+            if (result == AVERROR(EAGAIN)) return true;
+            if (result == AVERROR_EOF) {
+                reachedEof = true;
+                return true;
+            }
+            if (result < 0 || !deliver(frame))
+                return false;
+            av_frame_unref(frame);
+        }
+        return true;
+    };
+
     bool keepGoing = true;
-    while (keepGoing && !stopping_.load() && av_read_frame(format, packet) >= 0) {
+    while (keepGoing && !stopping_.load()) {
+        result = av_read_frame(format, packet);
+        if (result < 0)
+            break;
+
         if (packet->stream_index == streamIndex) {
-            result = avcodec_send_packet(codec, packet);
-            if (result >= 0 || result == AVERROR(EAGAIN)) {
-                while (!stopping_.load()) {
-                    result = avcodec_receive_frame(codec, frame);
-                    if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) break;
-                    if (result < 0 || !deliver(frame)) { keepGoing = false; break; }
-                    av_frame_unref(frame);
+            bool packetAccepted = false;
+            while (!stopping_.load() && !packetAccepted) {
+                result = avcodec_send_packet(codec, packet);
+                if (result == AVERROR(EAGAIN)) {
+                    bool reachedEof = false;
+                    if (!drainDecoder(reachedEof) || reachedEof) {
+                        keepGoing = false;
+                        break;
+                    }
+                    continue;
                 }
-            } else keepGoing = false;
+                if (result < 0) {
+                    keepGoing = false;
+                    break;
+                }
+
+                packetAccepted = true;
+                bool reachedEof = false;
+                if (!drainDecoder(reachedEof) || reachedEof)
+                    keepGoing = false;
+            }
         }
         av_packet_unref(packet);
     }
 
-    // Drain delayed B-frames at end of stream before reporting completion.
+    // Flush only after all input packets have been submitted. If the decoder
+    // asks for output to be drained first, retry the null flush packet.
     if (!stopping_.load()) {
-        const int flushResult = avcodec_send_packet(codec, nullptr);
-        if (flushResult >= 0 || flushResult == AVERROR_EOF) {
-            while (!stopping_.load()) {
-                const int receiveResult = avcodec_receive_frame(codec, frame);
-                if (receiveResult == AVERROR(EAGAIN) || receiveResult == AVERROR_EOF)
+        bool flushAccepted = false;
+        while (!stopping_.load() && !flushAccepted) {
+            const int flushResult = avcodec_send_packet(codec, nullptr);
+            if (flushResult == AVERROR(EAGAIN)) {
+                bool reachedEof = false;
+                if (!drainDecoder(reachedEof))
                     break;
-                if (receiveResult < 0 || !deliver(frame))
+                if (reachedEof) {
+                    flushAccepted = true;
                     break;
-                av_frame_unref(frame);
+                }
+                continue;
             }
+            if (flushResult == AVERROR_EOF) {
+                flushAccepted = true;
+                break;
+            }
+            if (flushResult < 0)
+                break;
+            flushAccepted = true;
+        }
+        if (flushAccepted) {
+            bool reachedEof = false;
+            drainDecoder(reachedEof);
         }
     }
 
