@@ -131,3 +131,9 @@ Stage 6 also includes the following visible controls: previous frame, next frame
 - Record request-to-display total time, FFmpeg indexed-seek duration, decode/read duration, number of decoded frames, YUV frame-copy duration, and renderer upload/render duration.
 - Use the measurements to identify the dominant cost before changing the preview algorithm or introducing hardware decoding.
 - Drag-preview behavior and its 80 ms request cadence are unchanged by this diagnostic instrumentation.
+
+## Current completion status (2026-12-21)
+
+Stage 6 is **not complete**. The implementation includes the A/B boundary search, navigation controls, timeline overlays, and click/drag preview worker, but final user acceptance is still pending. The latest known user-visible issue is delayed still-frame preview after a discrete seek-bar click (approximately one second in the earlier test), and the diagnostic timing path must be exercised with test video Z before deciding which component to optimize. Do not begin Stage 7 until this is resolved and the Stage 6 acceptance conditions above are met.
+
+The successful GitHub Actions run #200 built the diagnostic version. Subsequent private-repository runs #201 and #202 failed before any runner step started (runner ID 0, no steps), so they do not indicate a source compilation regression. The public migration must be built from its Stage 6 baseline before further code changes are accepted.
