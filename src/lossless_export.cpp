@@ -182,7 +182,6 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         result.error = L"同名のファイルが既に存在します。別の保存先を指定してください。"; return result;
     }
     PriorityRestore priority;
-    PriorityRestore priority;
     FileLock sourceLock;
     if (!sourceLock.Open(inputPath, sourceIdentity)) {
         result.error = L"元ファイルを読み取り専用で確保できません。他のアプリで使用中の可能性があります。";
