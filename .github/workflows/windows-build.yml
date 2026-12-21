@@ -264,7 +264,7 @@ jobs:
           MSVCRuntime=Static
           FFmpeg=9.1
           FFmpegFeatures=avcodec,avformat,swresample
-           FFmpegEncoders=Disabled
+          FFmpegEncoders=Disabled
           FFmpegTriplet=x64-windows-staticcrt
           VcpkgBaseline=383f2d8161f32597e5f61ee3685283cefd5d48cd
           "@ | Set-Content -Path "dist/build-info.txt" -Encoding utf8
