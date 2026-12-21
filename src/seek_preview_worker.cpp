@@ -126,16 +126,19 @@ namespace
     struct PreviewHardwareState
     {
         AVPixelFormat pixelFormat = AV_PIX_FMT_NONE;
+        bool selected = false;
     };
 
     AVPixelFormat SelectPreviewHardwareFormat(AVCodecContext* context,
         const AVPixelFormat* formats)
     {
-        const auto* state = static_cast<const PreviewHardwareState*>(context->opaque);
+        auto* state = static_cast<PreviewHardwareState*>(context->opaque);
         if (state && formats) {
             for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format) {
-                if (*format == state->pixelFormat)
+                if (*format == state->pixelFormat) {
+                    state->selected = true;
                     return *format;
+                }
             }
         }
         return formats ? formats[0] : AV_PIX_FMT_NONE;
@@ -283,6 +286,7 @@ void SeekPreviewWorker::Run(std::wstring path)
         avcodec_free_context(&codec.value);
         codec.value = avcodec_alloc_context3(decoder);
         hardwareState.pixelFormat = AV_PIX_FMT_NONE;
+        hardwareState.selected = false;
         if (codec.value &&
             avcodec_parameters_to_context(codec.value, stream->codecpar) >= 0) {
             codec.value->pkt_timebase = stream->time_base;
@@ -369,6 +373,7 @@ void SeekPreviewWorker::Run(std::wstring path)
             if (copied) {
                 result->requestStartedNs = requestStartedNs;
                 result->diagnosticClick = diagnosticClick;
+                result->hardwareAccelerated = hardwareState.selected;
                 result->seekMs = seekMs;
                 result->decodeMs = 0.0;
                 result->copyMs = copyMs;
