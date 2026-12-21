@@ -1411,9 +1411,9 @@ namespace
         case WM_SYSCOMMAND:
             if ((wParam & 0xFFF0) == kLicenseInfoCommand) {
                 MessageBoxW(window,
-                    L"このソフトウェアはFFmpegのライブラリを使用しています。\\n"
-                    L"FFmpegはGNU Lesser General Public License (LGPL) version 2.1 or laterでライセンスされています。\\n"
-                    L"ライセンス本文、対応するソースコード、パッチおよびビルド情報は、配布ZIP内の licenses\\\\ffmpeg-source フォルダーに含まれます。\\n"
+                    L"このソフトウェアはFFmpegのライブラリを使用しています。\n"
+                    L"FFmpegはGNU Lesser General Public License (LGPL) version 2.1 or laterでライセンスされています。\n"
+                    L"ライセンス本文、対応するソースコード、パッチおよびビルド情報は、配布ZIP内の licenses\\ffmpeg-source フォルダーに含まれます。\n"
                     L"FFmpeg: https://ffmpeg.org/",
                     L"ライセンス情報", MB_OK | MB_ICONINFORMATION);
                 return 0;
