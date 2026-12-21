@@ -1,0 +1,6 @@
+diff --git a/ports/ffmpeg/portfile.cmake b/ports/ffmpeg/portfile.cmake
+--- a/ports/ffmpeg/portfile.cmake
++++ b/ports/ffmpeg/portfile.cmake
+@@ -34,1 +34,2 @@
+ set(OPTIONS "--enable-pic --disable-doc --enable-runtime-cpudetect --disable-autodetect")
++string(APPEND OPTIONS " --disable-encoders")
