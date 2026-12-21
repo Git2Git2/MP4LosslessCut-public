@@ -191,9 +191,9 @@ jobs:
           @"
           This software uses libraries from the FFmpeg project under the GNU Lesser General Public License (LGPL) version 2.1 or later.
           FFmpeg project: https://ffmpeg.org/
-          The corresponding FFmpeg n9.1 source archive and the vcpkg patch/build materials used for these DLLs are included in this ZIP under licenses/ffmpeg-source/.
           The FFmpeg libraries are dynamically linked DLLs and may be replaced independently.
-          See FFmpeg-COPYING.txt and the included upstream source archive for license terms and source.
+          The corresponding FFmpeg n9.1 source archive, license text, vcpkg patches, and build materials are supplied separately in MP4LosslessCut-ffmpeg-source.zip.
+          See that companion archive and FFmpeg-COPYING.txt for license terms and corresponding source.
           "@ | Set-Content -LiteralPath "dist/THIRD-PARTY-NOTICES.txt" -Encoding utf8
 
       - name: Create and verify ZIP
@@ -215,62 +215,60 @@ jobs:
           VcpkgBaseline=383f2d8161f32597e5f61ee3685283cefd5d48cd
           "@ | Set-Content -Path "dist/build-info.txt" -Encoding utf8
 
-          $zipPath = "dist/MP4LosslessCut-windows-x64.zip"
-          $temporaryZip = Join-Path $env:RUNNER_TEMP "MP4LosslessCut-windows-x64.zip"
-          Push-Location "dist"
-          try {
-            Compress-Archive -Path * -DestinationPath $temporaryZip -Force
-          }
-          finally {
-            Pop-Location
-          }
-          Copy-Item -LiteralPath $temporaryZip -Destination $zipPath -Force
+          $appZipPath = "dist/MP4LosslessCut-windows-x64.zip"
+          $sourceZipPath = "dist/MP4LosslessCut-ffmpeg-source.zip"
+          $temporaryAppZip = Join-Path $env:RUNNER_TEMP "MP4LosslessCut-windows-x64.zip"
+          $temporarySourceZip = Join-Path $env:RUNNER_TEMP "MP4LosslessCut-ffmpeg-source.zip"
+
+          # Keep the frequently downloaded application package small.
+          $appFiles = @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt") + @(Get-ChildItem -LiteralPath "dist" -Filter *.dll -File | ForEach-Object { $_.Name })
+          Compress-Archive -Path ($appFiles | ForEach-Object { Join-Path "dist" $_ }) -DestinationPath $temporaryAppZip -Force
+
+          # Preserve all corresponding-source and build materials in a companion archive.
+          Compress-Archive -Path "dist/licenses/ffmpeg-source/*" -DestinationPath $temporarySourceZip -Force
+          Copy-Item -LiteralPath $temporaryAppZip -Destination $appZipPath -Force
+          Copy-Item -LiteralPath $temporarySourceZip -Destination $sourceZipPath -Force
 
           $testRoot = Join-Path $env:RUNNER_TEMP "mp4losslesscut-package-check"
-          if (Test-Path $testRoot) {
-            Remove-Item $testRoot -Recurse -Force
-          }
+          if (Test-Path $testRoot) { Remove-Item $testRoot -Recurse -Force }
           New-Item -ItemType Directory -Path $testRoot | Out-Null
-          Expand-Archive -LiteralPath $zipPath -DestinationPath $testRoot
+          $appTestRoot = Join-Path $testRoot "app"
+          $sourceTestRoot = Join-Path $testRoot "source"
+          New-Item -ItemType Directory -Path $appTestRoot, $sourceTestRoot | Out-Null
+          Expand-Archive -LiteralPath $appZipPath -DestinationPath $appTestRoot
+          Expand-Archive -LiteralPath $sourceZipPath -DestinationPath $sourceTestRoot
 
-          $requiredFiles = @(
-            "MP4LosslessCut.exe",
-            "build-info.txt",
-            "THIRD-PARTY-NOTICES.txt",
-            "licenses/ffmpeg-source/ffmpeg-n9.1-source.tar.gz",
-            "licenses/ffmpeg-source/FFmpeg-COPYING.txt",
-            "licenses/ffmpeg-source/FFmpeg-BUILD-INFO.txt",
-            "licenses/ffmpeg-source/ffmpeg-config.log",
-            "licenses/ffmpeg-source/changes.diff"
-          )
-          foreach ($relativePath in $requiredFiles) {
-            $fullPath = Join-Path $testRoot $relativePath
-            if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
-              throw "Required package file is missing: $relativePath"
-            }
+          $requiredAppFiles = @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt")
+          foreach ($relativePath in $requiredAppFiles) {
+            if (-not (Test-Path -LiteralPath (Join-Path $appTestRoot $relativePath) -PathType Leaf)) { throw "Required application package file is missing: $relativePath" }
           }
 
-          $dlls = @(Get-ChildItem -LiteralPath $testRoot -Filter *.dll -File)
-          if ($dlls.Count -lt 4) {
-            throw "The ZIP does not contain all expected FFmpeg runtime DLLs."
+          $requiredSourceFiles = @("ffmpeg-n9.1-source.tar.gz", "FFmpeg-COPYING.txt", "FFmpeg-BUILD-INFO.txt", "ffmpeg-config.log", "changes.diff")
+          foreach ($relativePath in $requiredSourceFiles) {
+            if (-not (Test-Path -LiteralPath (Join-Path $sourceTestRoot $relativePath) -PathType Leaf)) { throw "Required corresponding-source file is missing: $relativePath" }
           }
 
-          $buildInfo = Get-Content -LiteralPath (Join-Path $testRoot "build-info.txt") -Raw
-          if ($buildInfo -notmatch "(?m)^Commit=$([regex]::Escape($env:GITHUB_SHA))\s*$") {
-            throw "The package build-info.txt does not match the source commit."
-          }
-          if ($buildInfo -notmatch "(?m)^Architecture=x64\s*$") {
-            throw "The package is not marked as x64."
-          }
+          $dlls = @(Get-ChildItem -LiteralPath $appTestRoot -Filter *.dll -File)
+          if ($dlls.Count -lt 4) { throw "The application ZIP does not contain all expected FFmpeg runtime DLLs." }
+          $buildInfo = Get-Content -LiteralPath (Join-Path $appTestRoot "build-info.txt") -Raw
+          if ($buildInfo -notmatch "(?m)^Commit=$([regex]::Escape($env:GITHUB_SHA))\s*$") { throw "The package build-info.txt does not match the source commit." }
+          if ($buildInfo -notmatch "(?m)^Architecture=x64\s*$") { throw "The package is not marked as x64." }
+          Write-Host "Application ZIP size: $((Get-Item $appZipPath).Length) bytes"
+          Write-Host "FFmpeg source ZIP size: $((Get-Item $sourceZipPath).Length) bytes"
+          Write-Host "Both package contents verified."
 
-          Write-Host "Package contents verified:"
-          Get-ChildItem -LiteralPath $testRoot -Recurse -File |
-            ForEach-Object { Write-Host $_.FullName.Substring($testRoot.Length + 1) }
-
-      - name: Upload build artifact
+      - name: Upload application artifact
         uses: actions/upload-artifact@v4
         with:
           name: MP4LosslessCut-windows-x64
           path: dist/MP4LosslessCut-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload FFmpeg corresponding-source artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MP4LosslessCut-ffmpeg-source
+          path: dist/MP4LosslessCut-ffmpeg-source.zip
           if-no-files-found: error
           retention-days: 1
