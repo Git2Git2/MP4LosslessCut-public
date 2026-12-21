@@ -211,7 +211,15 @@ jobs:
           "@ | Set-Content -Path "dist/build-info.txt" -Encoding utf8
 
           $zipPath = "dist/MP4LosslessCut-windows-x64.zip"
-          Compress-Archive -Path "dist/MP4LosslessCut.exe","dist/*.dll","dist/build-info.txt","dist/THIRD-PARTY-NOTICES.txt","dist/licenses" -DestinationPath $zipPath -Force
+          $temporaryZip = Join-Path $env:RUNNER_TEMP "MP4LosslessCut-windows-x64.zip"
+          Push-Location "dist"
+          try {
+            Compress-Archive -Path * -DestinationPath $temporaryZip -Force
+          }
+          finally {
+            Pop-Location
+          }
+          Copy-Item -LiteralPath $temporaryZip -Destination $zipPath -Force
 
           $testRoot = Join-Path $env:RUNNER_TEMP "mp4losslesscut-package-check"
           if (Test-Path $testRoot) {
