@@ -716,6 +716,14 @@ namespace
         g_seekPreviewDisplayedSerial = owned->serial;
         WriteDiagnostic(L"Seek preview: result accepted for display");
 
+        std::wstring renderError;
+        if (!g_videoRenderer.SetFrame(owned->frame, renderError)) {
+            WriteDiagnostic(L"Seek preview: renderer rejected decoded frame");
+            SetStatusMessage(renderError.c_str());
+            return;
+        }
+        WriteDiagnostic(L"Seek preview: decoded frame rendered");
+
         g_playback.SetPositionSeconds(owned->seconds);
         const auto whole = static_cast<std::int64_t>(owned->seconds);
         const auto total = static_cast<std::int64_t>(g_durationSeconds);
