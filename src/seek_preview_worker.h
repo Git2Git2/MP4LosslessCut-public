@@ -15,13 +15,6 @@ struct SeekPreviewResult
     std::uint64_t serial = 0;
     double seconds = 0.0;
     VideoFrame frame;
-    std::uint64_t requestStartedNs = 0;
-    double seekMs = 0.0;
-    double decodeMs = 0.0;
-    double copyMs = 0.0;
-    std::uint64_t framesDecoded = 0;
-    bool diagnosticClick = false;
-    bool hardwareAccelerated = false;
 };
 
 class SeekPreviewWorker
@@ -50,8 +43,6 @@ private:
     bool pending_ = false;
     double requestedSeconds_ = 0.0;
     std::uint64_t requestedSerial_ = 0;
-    std::uint64_t requestedAtNs_ = 0;
-    bool requestedDiagnostic_ = false;
     HWND notifyWindow_ = nullptr;
     UINT message_ = 0;
 };
