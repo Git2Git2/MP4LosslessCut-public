@@ -65,15 +65,20 @@ namespace
 
     bool CopyPreviewFrame(const AVFrame* source, VideoFrame& output)
     {
+        if (!source) return false;
         const auto format = static_cast<AVPixelFormat>(source->format);
-        if (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P)
+        const bool planar420 = format == AV_PIX_FMT_YUV420P ||
+            format == AV_PIX_FMT_YUVJ420P;
+        const bool semiPlanar420 = format == AV_PIX_FMT_NV12;
+        if (!planar420 && !semiPlanar420)
             return false;
         const int width = source->width;
         const int height = source->height;
         const int chromaWidth = (width + 1) / 2;
         const int chromaHeight = (height + 1) / 2;
         if (width <= 0 || height <= 0 || source->linesize[0] < width ||
-            source->linesize[1] < chromaWidth || source->linesize[2] < chromaWidth)
+            source->linesize[1] < (semiPlanar420 ? chromaWidth * 2 : chromaWidth) ||
+            (planar420 && source->linesize[2] < chromaWidth))
             return false;
 
         output.width = width;
@@ -89,10 +94,20 @@ namespace
             std::memcpy(output.y.data() + static_cast<size_t>(row) * width,
                 source->data[0] + static_cast<ptrdiff_t>(row) * source->linesize[0], width);
         for (int row = 0; row < chromaHeight; ++row) {
-            std::memcpy(output.u.data() + static_cast<size_t>(row) * chromaWidth,
-                source->data[1] + static_cast<ptrdiff_t>(row) * source->linesize[1], chromaWidth);
-            std::memcpy(output.v.data() + static_cast<size_t>(row) * chromaWidth,
-                source->data[2] + static_cast<ptrdiff_t>(row) * source->linesize[2], chromaWidth);
+            const auto* sourceU = source->data[1] +
+                static_cast<ptrdiff_t>(row) * source->linesize[1];
+            auto* destinationU = output.u.data() + static_cast<size_t>(row) * chromaWidth;
+            auto* destinationV = output.v.data() + static_cast<size_t>(row) * chromaWidth;
+            if (semiPlanar420) {
+                for (int column = 0; column < chromaWidth; ++column) {
+                    destinationU[column] = sourceU[column * 2];
+                    destinationV[column] = sourceU[column * 2 + 1];
+                }
+            } else {
+                std::memcpy(destinationU, sourceU, chromaWidth);
+                std::memcpy(destinationV, source->data[2] +
+                    static_cast<ptrdiff_t>(row) * source->linesize[2], chromaWidth);
+            }
         }
         return true;
     }
