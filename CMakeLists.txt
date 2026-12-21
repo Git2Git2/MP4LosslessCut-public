@@ -71,6 +71,13 @@ if(BUILD_TESTING)
     target_include_directories(stage6_navigation_tests PRIVATE src)
     add_test(NAME stage6_navigation_tests COMMAND stage6_navigation_tests)
 
+    add_executable(stage7_packet_copy_tests
+        tests/packet_copy_logic_tests.cpp
+    )
+    target_compile_features(stage7_packet_copy_tests PRIVATE cxx_std_20)
+    target_include_directories(stage7_packet_copy_tests PRIVATE src)
+    add_test(NAME stage7_packet_copy_tests COMMAND stage7_packet_copy_tests)
+
     if(MSVC)
         target_compile_options(stage6_nal_tests PRIVATE /W4 /permissive- /utf-8)
         target_compile_options(stage6_navigation_tests PRIVATE /W4 /permissive- /utf-8)
