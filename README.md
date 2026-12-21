@@ -33,4 +33,4 @@ Artifacts from a public repository are publicly accessible while retained. No Re
 
 ## License and reuse
 
-This repository is published for source visibility and development tracking. **No license is granted for copying, modifying, or redistributing this project's code.** No third-party license is changed by this statement. FFmpeg and other dependencies remain subject to their own licenses; the corresponding FFmpeg source and build materials are included in the application ZIP.
+This repository is published for source visibility and development tracking. **No open-source license is granted for general copying, modification, or redistribution of this project's code.** However, while this repository is public, GitHub's Terms of Service allow other GitHub users to view and fork it within GitHub. Making the repository private later does not remove copies or forks already made. No third-party license is changed by this statement. FFmpeg and other dependencies remain subject to their own licenses; the corresponding FFmpeg source and build materials are included in the application ZIP.
