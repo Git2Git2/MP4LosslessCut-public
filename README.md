@@ -17,17 +17,20 @@ Implemented in the current source:
 
 See [STAGE_6_DESIGN.md](STAGE_6_DESIGN.md) for the Stage 6 behavior and technical constraints, and [TESTING.md](TESTING.md) for automated test coverage and its limitations.
 
-## Build and automated tests
+## Build and ZIP artifact
 
-The GitHub Actions workflow is manually triggered and runs on the standard `windows-2022` hosted runner. It builds the application, runs the native CTest suite, and checks runtime dependencies.
+The GitHub Actions workflow is manually triggered and runs on the standard `windows-2022` hosted runner. It builds the application, runs the native CTest suite, checks runtime dependencies, prepares the corresponding FFmpeg source/build materials, creates a Windows x64 ZIP, verifies the ZIP contents, and uploads it as a short-lived Actions artifact (one-day retention).
 
-The workflow intentionally does not upload or publish EXE/DLL artifacts. FFmpeg source, exact build configuration, and the corresponding license-compliance materials must be prepared and verified before distributing binaries.
+The ZIP contains the application executable, required FFmpeg DLLs, build information, third-party notices, and the exact FFmpeg n9.1 source archive plus the pinned vcpkg port recipe, patch set, generated build script, configure log, and build output log used for the DLL build. The workflow verifies the upstream source archive SHA-512 and rejects build logs that enable GPL, nonfree, or LGPLv3-only options. This is a reproducibility and compliance safeguard, not a legal opinion; the package should still be reviewed before broader redistribution.
+
+Artifacts from a public repository are publicly accessible while retained. No Releases, automatic build triggers, or external announcements are configured.
 
 ## Dependencies
 
 - C++20 and the Windows SDK / MSVC toolchain.
 - FFmpeg 9.1, resolved through the pinned vcpkg baseline in `vcpkg.json`.
+- FFmpeg is dynamically linked; the selected vcpkg features are `avcodec`, `avformat`, and `swresample`, with the required `avutil` dependency.
 
 ## License and reuse
 
-This repository is published for source visibility and development tracking. **No license is granted for copying, modifying, or redistributing this project's code.** No third-party license is changed by this statement. FFmpeg and other dependencies remain subject to their own licenses.
+This repository is published for source visibility and development tracking. **No license is granted for copying, modifying, or redistributing this project's code.** No third-party license is changed by this statement. FFmpeg and other dependencies remain subject to their own licenses; the corresponding FFmpeg source and build materials are included in the application ZIP.
