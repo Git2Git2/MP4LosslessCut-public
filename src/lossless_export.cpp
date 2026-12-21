@@ -83,7 +83,7 @@ std::wstring AvError(int code) {
     av_strerror(code, text, sizeof(text));
     const int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
     if (n <= 1) return L"FFmpeg error " + std::to_wstring(code);
-    std::wstring result(static_cast<std::size_t>(n), L'\\0');
+    std::wstring result(static_cast<std::size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, text, -1, result.data(), n);
     result.resize(static_cast<std::size_t>(n - 1));
     return result;
@@ -319,8 +319,11 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         code = av_write_trailer(output.context);
         if (code < 0) result.error = L"MP4の終了情報を書き込めません: " + AvError(code);
     }
-    if (output.context->pb && !(output.context->oformat->flags & AVFMT_NOFILE))
-        avio_closep(&output.context->pb);
+    if (output.context->pb && !(output.context->oformat->flags & AVFMT_NOFILE)) {
+        const int closeResult = avio_closep(&output.context->pb);
+        if (closeResult < 0 && result.error.empty())
+            result.error = L"一時MP4を正常に閉じられません: " + AvError(closeResult);
+    }
 
     if (result.cancelled || !result.error.empty() || !sourceLock.Unchanged()) {
         if (!result.cancelled && result.error.empty())
