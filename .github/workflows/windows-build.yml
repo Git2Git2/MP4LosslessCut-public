@@ -42,8 +42,10 @@ jobs:
               $changed = $true
             } else {
               git diff --quiet $before $env:GITHUB_SHA -- CMakeLists.txt vcpkg.json vcpkg-configuration.json triplets .github/workflows/windows-build.yml
-              $changed = ($LASTEXITCODE -eq 1)
-              if ($LASTEXITCODE -gt 1) { throw 'Could not determine whether FFmpeg build inputs changed.' }
+              $gitDiffExit = $LASTEXITCODE
+              $changed = ($gitDiffExit -eq 1)
+              if ($gitDiffExit -gt 1) { throw 'Could not determine whether FFmpeg build inputs changed.' }
+              $global:LASTEXITCODE = 0
             }
           }
           "changed=$($changed.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
