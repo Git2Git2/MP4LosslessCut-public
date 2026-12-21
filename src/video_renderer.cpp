@@ -251,7 +251,7 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
         impl_->yView.Reset(); impl_->uView.Reset(); impl_->vView.Reset();
         impl_->yTexture.Reset(); impl_->uTexture.Reset(); impl_->vTexture.Reset();
         // Keep the three texture COM references in renderer-owned members.
-            for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 3; ++i) {
             D3D11_TEXTURE2D_DESC desc{};
             desc.Width = dims[i][0]; desc.Height = dims[i][1];
             desc.MipLevels = 1; desc.ArraySize = 1;
@@ -292,12 +292,11 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
                 return false;
             }
         }
-            impl_->frameWidth = frame.width;
+        impl_->frameWidth = frame.width;
         impl_->frameHeight = frame.height;
     }
 
     const std::vector<uint8_t>* planes[3] = { &frame.y, &frame.u, &frame.v };
-    // Resolve the texture directly in the upload loop; no pointer array.
     if (!impl_->context || !impl_->device) {
         error = L"D3D11描画コンテキストが利用できません。";
         return false;
@@ -312,13 +311,13 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
         const size_t planeSize = planeSlotValid ? planes[i]->size() : 0;
         const bool planeDataValid = planeSlotValid && planeSize != 0;
         if (!textureValid || !planeSlotValid || !planeDataValid) {
-                error = L"D3D11テクスチャまたは映像プレーンの状態が不正です。
+            error = L"D3D11テクスチャまたは映像プレーンの状態が不正です。";
             return false;
         }
         const UINT rowBytes = dims[i][0];
         const size_t expectedBytes = static_cast<size_t>(rowBytes) * dims[i][1];
         if (planes[i]->size() != expectedBytes) {
-                error = L"映像データのサイズがテクスチャと一致しません。";
+            error = L"映像データのサイズがテクスチャと一致しません。";
             return false;
         }
         wchar_t detail[512]{};
