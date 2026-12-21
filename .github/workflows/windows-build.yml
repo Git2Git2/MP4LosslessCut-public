@@ -64,7 +64,7 @@ jobs:
           $needle = 'message(STATUS "Building Options: ${OPTIONS}")'
           if ($portText.Contains("--disable-encoders")) { throw "FFmpeg encoder-disable option was already applied unexpectedly." }
           if (-not $portText.Contains($needle)) { throw "The pinned FFmpeg port does not contain the final configure-options anchor." }
-          $replacement = 'string(APPEND OPTIONS " --disable-encoders")' + [Environment]::NewLine + $needle
+          $replacement = '# This application only decodes; keep FFmpeg encoders out of the build.' + [Environment]::NewLine + 'string(APPEND OPTIONS " --disable-encoders")' + [Environment]::NewLine + $needle
           $portText = $portText.Replace($needle, $replacement)
           [System.IO.File]::WriteAllText($portfile, $portText, [System.Text.UTF8Encoding]::new($false))
           if (-not [System.IO.File]::ReadAllText($portfile).Contains('string(APPEND OPTIONS " --disable-encoders")')) {
