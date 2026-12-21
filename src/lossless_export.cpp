@@ -29,11 +29,15 @@ struct FileLock {
     HANDLE handle = INVALID_HANDLE_VALUE;
     BY_HANDLE_FILE_INFORMATION initial{};
     ~FileLock() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
-    bool Open(const std::wstring& path) {
+    bool Open(const std::wstring& path, const LosslessSourceIdentity& expected) {
         handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        return handle != INVALID_HANDLE_VALUE &&
-            GetFileInformationByHandle(handle, &initial) != FALSE;
+        if (handle == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(handle, &initial)) return false;
+        const std::uint64_t size = (static_cast<std::uint64_t>(initial.nFileSizeHigh) << 32) | initial.nFileSizeLow;
+        const std::uint64_t write = (static_cast<std::uint64_t>(initial.ftLastWriteTime.dwHighDateTime) << 32) | initial.ftLastWriteTime.dwLowDateTime;
+        const std::uint64_t index = (static_cast<std::uint64_t>(initial.nFileIndexHigh) << 32) | initial.nFileIndexLow;
+        return expected.valid && expected.size == size && expected.lastWrite == write &&
+            expected.volumeSerial == initial.dwVolumeSerialNumber && expected.fileIndex == index;
     }
     bool Unchanged() const {
         BY_HANDLE_FILE_INFORMATION now{};
@@ -58,6 +62,10 @@ struct FormatOwner {
             avio_closep(&context->pb);
         avformat_free_context(context);
     }
+};
+struct TempCleanup {
+    std::wstring path;
+    ~TempCleanup() { if (!path.empty()) DeleteFileW(path.c_str()); }
 };
 struct PacketOwner {
     AVPacket* packet = av_packet_alloc();
@@ -134,15 +142,38 @@ bool WritePacket(AVFormatContext* output, AVPacket* packet, AVStream* in,
 }
 }
 
+bool CaptureLosslessSourceIdentity(const std::wstring& path, LosslessSourceIdentity& identity)
+{
+    identity = LosslessSourceIdentity{};
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool ok = GetFileInformationByHandle(file, &info) != FALSE;
+    CloseHandle(file);
+    if (!ok) return false;
+    identity.valid = true;
+    identity.size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    identity.lastWrite = (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime;
+    identity.volumeSerial = info.dwVolumeSerialNumber;
+    identity.fileIndex = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    return true;
+}
+
 LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     const std::wstring& outputPath, const BoundaryPoint& start,
-    const BoundaryPoint& end, const std::atomic_bool& cancelled) {
+    const BoundaryPoint& end, const LosslessSourceIdentity& sourceIdentity,
+    const std::atomic_bool& cancelled) {
     LosslessExportResult result;
     if (cancelled.load()) { result.cancelled = true; return result; }
     if (!start.valid || !end.valid || !IsValidBoundaryInterval(start, end) ||
         start.timeBase.num <= 0 || start.timeBase.den <= 0 ||
         end.timeBase.num <= 0 || end.timeBase.den <= 0) {
         result.error = L"A/B境界が正しくありません。"; return result;
+    }
+    if (outputPath.size() < 4 || CompareStringOrdinal(outputPath.c_str() + outputPath.size() - 4, -1, L".mp4", -1, TRUE) != CSTR_EQUAL) {
+        result.error = L"保存先の拡張子は .mp4 にしてください。"; return result;
     }
     if (SamePath(inputPath, outputPath)) {
         result.error = L"元ファイルと同じ場所には保存できません。"; return result;
@@ -151,8 +182,9 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         result.error = L"同名のファイルが既に存在します。別の保存先を指定してください。"; return result;
     }
     PriorityRestore priority;
+    PriorityRestore priority;
     FileLock sourceLock;
-    if (!sourceLock.Open(inputPath)) {
+    if (!sourceLock.Open(inputPath, sourceIdentity)) {
         result.error = L"元ファイルを読み取り専用で確保できません。他のアプリで使用中の可能性があります。";
         return result;
     }
@@ -165,6 +197,7 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         result.error = L"一時ファイルを作成できません。保存先の空き容量とアクセス権を確認してください。";
         return result;
     }
+    TempCleanup tempCleanup{ tempPath };
     const auto discard = [&]() { DeleteFileW(tempPath.c_str()); };
     std::string tempUtf8;
     if (!ToUtf8(tempPath, tempUtf8)) { discard(); result.error = L"一時ファイルのパスを変換できません。"; return result; }
@@ -180,6 +213,10 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         discard(); result.cancelled = cancelled.load();
         if (!result.cancelled) result.error = L"元MP4を開けません: " + AvError(code);
         return result;
+    }
+    if (!input.context->iformat || !input.context->iformat->name ||
+        std::string(input.context->iformat->name).find("mov") == std::string::npos) {
+        discard(); result.error = L"入力ファイルは対応するMP4コンテナではありません。"; return result;
     }
     code = avformat_find_stream_info(input.context, nullptr);
     if (code < 0) {
@@ -332,8 +369,10 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         if (result.cancelled) result.error = L"保存をキャンセルしました。一時ファイルは破棄しました。";
         return result;
     }
-    if (GetFileAttributesW(tempPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        discard(); result.error = L"保存した一時ファイルを確認できません。"; return result;
+    WIN32_FILE_ATTRIBUTE_DATA outputInfo{};
+    if (!GetFileAttributesExW(tempPath.c_str(), GetFileExInfoStandard, &outputInfo) ||
+        (outputInfo.nFileSizeHigh == 0 && outputInfo.nFileSizeLow == 0)) {
+        discard(); result.error = L"保存した一時ファイルを確認できないか、空のファイルです。"; return result;
     }
     if (!MoveFileW(tempPath.c_str(), outputPath.c_str())) {
         discard(); result.error = L"完成ファイル名へ変更できません。既存ファイルを上書きしないため保存を中止しました。";

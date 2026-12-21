@@ -120,6 +120,7 @@ namespace
     bool g_playbackPaused = false;
     std::wstring g_sourcePath;
     std::wstring g_outputPath;
+    LosslessSourceIdentity g_sourceIdentity;
     void SetStatusMessage(const wchar_t* message)
     {
         if (!g_statusLabel) return;
@@ -604,6 +605,7 @@ namespace
         g_playbackPaused = false;
         SetWindowTextW(g_playButton, L"再生");
         g_isSaving = true;
+        g_seekDragging = false;
         g_cancelSave.store(false);
         g_outputPath = outputPath;
         DragAcceptFiles(window, FALSE);
@@ -613,12 +615,13 @@ namespace
         const std::wstring inputPath = g_sourcePath;
         const BoundaryPoint startPoint = g_boundaryA;
         const BoundaryPoint endPoint = g_boundaryB;
+        const LosslessSourceIdentity sourceIdentity = g_sourceIdentity;
         try {
             g_saveThread = std::thread([window, inputPath, outputPath, startPoint, endPoint]() {
                 auto* completed = new SaveWorkerResult();
                 try {
                     completed->result = SaveMp4Lossless(inputPath, outputPath,
-                        startPoint, endPoint, g_cancelSave);
+                        startPoint, endPoint, sourceIdentity, g_cancelSave);
                 } catch (...) {
                     completed->result.error = L"保存中に予期しない内部エラーが発生しました。";
                 }
@@ -1062,6 +1065,7 @@ namespace
         EnableWindow(g_seekBar, FALSE);
         g_durationSeconds = 0.0;
         g_sourcePath = path.data();
+        g_sourceIdentity = LosslessSourceIdentity{};
         g_outputPath.clear();
 
         if (!HasMp4Extension(g_sourcePath))
@@ -1080,6 +1084,13 @@ namespace
         SetWindowTextW(g_fileLabel,
             (L"読み込んだファイル: " + FileNameOnly(g_sourcePath)).c_str());
         SetWindowTextW(g_outputLabel, L"保存先: 未指定");
+        if (!CaptureLosslessSourceIdentity(g_sourcePath, g_sourceIdentity)) {
+            g_sourcePath.clear();
+            SetStatusMessage(L"元ファイルの識別情報を取得できません。");
+            SetWindowTextW(window, L"無劣化 MP4 カット");
+            UpdateBoundaryUi();
+            return;
+        }
         StartProbe(window, g_sourcePath);
     }
 
@@ -1557,6 +1568,9 @@ namespace
         DiscardQueuedPlaybackMessages(window);
             g_cancelSave.store(true);
             if (g_saveThread.joinable()) g_saveThread.join();
+            MSG pendingSave{};
+            while (PeekMessageW(&pendingSave, window, kSaveCompletedMessage, kSaveCompletedMessage, PM_REMOVE))
+                delete reinterpret_cast<SaveWorkerResult*>(pendingSave.lParam);
             g_cancelProbe.store(true);
             if (g_probeThread.joinable())
                 g_probeThread.join();
