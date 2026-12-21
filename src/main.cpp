@@ -694,10 +694,8 @@ namespace
     void HandleSeekPreviewFrame(SeekPreviewResult* result)
     {
         std::unique_ptr<SeekPreviewResult> owned(result);
-        WriteDiagnostic(L"Seek preview: result message received");
         if (!owned || (!g_seekDragging && !g_seekPreviewPendingCommit) ||
             !g_seekPreviewActive || !g_videoLoaded) {
-            WriteDiagnostic(L"Seek preview: result rejected by UI state");
             return;
         }
 
@@ -714,7 +712,6 @@ namespace
                 return;
         }
         g_seekPreviewDisplayedSerial = owned->serial;
-        WriteDiagnostic(L"Seek preview: result accepted for display");
 
         std::wstring renderError;
         if (!g_videoRenderer.SetFrame(owned->frame, renderError)) {
@@ -722,7 +719,6 @@ namespace
             SetStatusMessage(renderError.c_str());
             return;
         }
-        WriteDiagnostic(L"Seek preview: decoded frame rendered");
 
         g_playback.SetPositionSeconds(owned->seconds);
         const auto whole = static_cast<std::int64_t>(owned->seconds);
@@ -1147,7 +1143,6 @@ namespace
                     : minimum;
                 SendMessageW(control, TBM_SETPOS, TRUE, position);
                 HWND parent = GetParent(control);
-                WriteDiagnostic(L"Seek bar: track click translated to TB_THUMBPOSITION");
                 SendMessageW(parent, WM_HSCROLL,
                     MAKEWPARAM(TB_THUMBPOSITION, position),
                     reinterpret_cast<LPARAM>(control));
@@ -1331,7 +1326,6 @@ namespace
                 const bool commit = code == TB_THUMBPOSITION ||
                     (code == TB_ENDTRACK && !g_seekCommitHandled);
                 if (commit)
-                    WriteDiagnostic(L"Seek bar: preview commit notification received");
                 if (code == TB_THUMBPOSITION)
                     g_seekCommitHandled = true;
                 if (code == TB_ENDTRACK)
