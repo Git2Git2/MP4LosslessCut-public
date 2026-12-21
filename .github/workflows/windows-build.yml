@@ -211,7 +211,7 @@ jobs:
           if ($verificationText -notmatch '(?i)--enable-shared' -or $verificationText -notmatch '(?i)--disable-static') {
             throw "The FFmpeg configure/build materials do not confirm shared-library-only output."
           }
-          $finalOptionsLine = @($buildLogLines = Get-Content -LiteralPath $buildLog.FullName | Where-Object { $_ -match 'Building Options:' }) | Select-Object -First 1
+          $finalOptionsLine = Get-Content -LiteralPath $buildLog.FullName | Where-Object { $_ -match 'Building Options:' } | Select-Object -First 1
           if (-not $finalOptionsLine -or $finalOptionsLine -notmatch '(?i)--disable-encoders') {
             throw "The final FFmpeg configure options do not confirm that all encoders are disabled."
           }
