@@ -4,7 +4,7 @@ A lightweight Windows x64 application for inspecting MP4 video and selecting saf
 
 ## Current development status
 
-The project has completed its Stage 6 navigation and A/B-boundary interface work.
+The project has completed its Stage 6 navigation and A/B-boundary interface work. Stage 7 packet-copy work has resumed; the first increment establishes and tests conservative packet-interval selection rules.
 
 Implemented in the current source:
 - MP4 file loading and video/audio playback.
@@ -13,9 +13,9 @@ Implemented in the current source:
 - H.264 IDR and HEVC IDR access-point checks; ambiguous or unsupported cases are rejected rather than guessed.
 - Native Win32 interface and Direct3D-based video presentation.
 
-**Lossless packet-copy saving and output verification (Stages 7 and 8) are not implemented yet.** The current application therefore does not yet produce cut video files. Seek-preview responsiveness also remains an area for further refinement.
+**The packet-copy writer and output verification (Stages 7 and 8) are not implemented yet.** The current application therefore does not yet produce cut video files. Seek-preview responsiveness also remains an area for further refinement.
 
-See [STAGE_6_DESIGN.md](STAGE_6_DESIGN.md) for the Stage 6 behavior and technical constraints, and [TESTING.md](TESTING.md) for automated test coverage and its limitations.
+See [STAGE_6_DESIGN.md](STAGE_6_DESIGN.md) for the Stage 6 behavior, [STAGE_7_DESIGN.md](STAGE_7_DESIGN.md) for the resumed packet-copy design, and [TESTING.md](TESTING.md) for automated test coverage and its limitations.
 
 ## Build and ZIP artifact
 
