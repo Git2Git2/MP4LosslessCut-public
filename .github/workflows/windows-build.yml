@@ -2,6 +2,8 @@ name: Windows x64 build, tests, and ZIP
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
 
 concurrency:
   group: windows-build-${{ github.ref }}
