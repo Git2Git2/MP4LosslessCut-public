@@ -5,6 +5,7 @@
 #include <windows.h>
 #include "lossless_export.h"
 #include "access_unit_inspector.h"
+#include "mp4_duration_patcher.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -12,9 +13,12 @@ extern "C" {
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
 #include <libavutil/mathematics.h>
+#include <libavutil/opt.h>
 }
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -246,6 +250,24 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     if (av_cmp_q(inVideo->time_base, start.timeBase) || av_cmp_q(inVideo->time_base, end.timeBase)) {
         discard(); result.error = L"境界検索後に映像の時間単位が変化しました。"; return result;
     }
+    if (end.pts <= start.pts ||
+        (start.pts < 0 && end.pts > std::numeric_limits<std::int64_t>::max() + start.pts)) {
+        discard(); result.error = L"A/Bの映像時刻が正しい順序ではありません。"; return result;
+    }
+    const int timeBaseGcd = std::gcd(inVideo->time_base.num, inVideo->time_base.den);
+    const std::int64_t movieTimescale64 = inVideo->time_base.den / timeBaseGcd;
+    if (timeBaseGcd <= 0 || movieTimescale64 <= 0 ||
+        movieTimescale64 > std::numeric_limits<int>::max()) {
+        discard(); result.error = L"映像の時間単位をMP4の時間単位へ正確に変換できません。"; return result;
+    }
+    const int movieTimescale = static_cast<int>(movieTimescale64);
+    const std::int64_t frameSpan = end.pts - start.pts;
+    const AVRational movieTimeBase{ 1, movieTimescale };
+    const std::int64_t targetDuration = av_rescale_q(frameSpan, inVideo->time_base, movieTimeBase);
+    if (targetDuration <= 0 ||
+        av_rescale_q(targetDuration, movieTimeBase, inVideo->time_base) != frameSpan) {
+        discard(); result.error = L"B地点の時間をMP4で正確に表現できません。"; return result;
+    }
 
     FormatOwner output;
     code = avformat_alloc_output_context2(&output.context, nullptr, "mp4", tempUtf8.c_str());
@@ -277,6 +299,10 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         code = avio_open(&output.context->pb, tempUtf8.c_str(), AVIO_FLAG_WRITE);
         if (code < 0) { discard(); result.error = L"一時MP4を開けません: " + AvError(code); return result; }
     }
+    code = av_opt_set_int(output.context->priv_data, "movie_timescale", movieTimescale, 0);
+    if (code < 0) {
+        discard(); result.error = L"MP4の時間単位を設定できません: " + AvError(code); return result;
+    }
     AVDictionary* options = nullptr;
     av_dict_set(&options, "use_editlist", "1", 0);
     code = avformat_write_header(output.context, &options);
@@ -289,12 +315,17 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     if (code < 0) { discard(); result.error = L"A地点へ移動できません: " + AvError(code); return result; }
     const std::int64_t startUs = av_rescale_q(start.pts, start.timeBase, AV_TIME_BASE_Q);
     std::int64_t lastDts[2] = { AV_NOPTS_VALUE, AV_NOPTS_VALUE };
-    bool started = false, foundEnd = false;
+    bool started = false;
+    bool foundBFrame = false;
+    bool videoEndClosed = false;
+    bool audioPassedEnd = audioIndex < 0;
+    bool reachedEof = false;
     std::uint64_t videoPackets = 0, audioPackets = 0;
 
     while (!cancelled.load()) {
+        if (videoEndClosed && audioPassedEnd) break;
         code = av_read_frame(input.context, packet.packet);
-        if (code == AVERROR_EOF) break;
+        if (code == AVERROR_EOF) { reachedEof = true; break; }
         if (code < 0) { result.error = L"元MP4の読み込み中にエラーが発生しました: " + AvError(code); break; }
         const int streamIndex = packet.packet->stream_index;
         const int slot = streamIndex == videoIndex ? 0 : (streamIndex == audioIndex ? 1 : -1);
@@ -303,10 +334,11 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         AVStream* out = output.context->streams[outIndex[slot]];
 
         if (slot == 0) {
+            if (videoEndClosed) { av_packet_unref(packet.packet); continue; }
             if (packet.packet->pts == AV_NOPTS_VALUE) { result.error = L"映像パケットのPTSを確認できません。"; break; }
             if (!started) {
                 if (packet.packet->pts == start.pts && !(packet.packet->flags & AV_PKT_FLAG_KEY)) {
-                    result.error = L"A地点はIDRフレームではないため、現在の方式では無劣化カットできません。A地点は変更せず保存を中止しました。";
+                    result.error = L"A地点は安全なIDRフレームではありません。A地点は変更せず保存を中止しました。";
                     break;
                 }
                 if (packet.packet->pts != start.pts) {
@@ -317,36 +349,45 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
                     result.error = L"A地点のIDRパケットを再確認できません。"; break;
                 }
                 started = true;
-            } else if (packet.packet->pts == end.pts) {
-                if (!(packet.packet->flags & AV_PKT_FLAG_KEY)) {
-                    result.error = L"B地点はIDRフレームではないため、現在の方式では無劣化カットできません。B地点は変更せず保存を中止しました。";
-                    break;
-                }
-                const auto check = InspectMp4VideoPacket(in->codecpar, packet.packet);
-                if (!check.valid || !check.singleAccessUnit || !check.approvedIdr) {
-                    result.error = L"B地点のIDRパケットを再確認できません。"; break;
-                }
-                foundEnd = true;
-                av_packet_unref(packet.packet);
-                break;
             }
+
+            if (packet.packet->pts == end.pts)
+                foundBFrame = true;
+
+            const bool atOrAfterB =
+                av_compare_ts(packet.packet->pts, in->time_base, end.pts, end.timeBase) >= 0;
+            bool safeIdrAtOrAfterB = false;
+            if (atOrAfterB) {
+                packet.packet->flags |= AV_PKT_FLAG_DISCARD;
+                if (packet.packet->flags & AV_PKT_FLAG_KEY) {
+                    const auto check = InspectMp4VideoPacket(in->codecpar, packet.packet);
+                    safeIdrAtOrAfterB =
+                        check.valid && check.singleAccessUnit && check.approvedIdr;
+                }
+            }
+
             if (!WritePacket(output.context, packet.packet, in, out, startUs, lastDts[slot], result.error)) break;
             ++videoPackets;
+            if (atOrAfterB && safeIdrAtOrAfterB)
+                videoEndClosed = true;
         } else {
-            if (packet.packet->pts == AV_NOPTS_VALUE || packet.packet->duration <= 0) {
+            if (audioPassedEnd) { av_packet_unref(packet.packet); continue; }
+            if (packet.packet->pts == AV_NOPTS_VALUE || packet.packet->duration <= 0 ||
+                packet.packet->pts > std::numeric_limits<std::int64_t>::max() - packet.packet->duration) {
                 result.error = L"音声パケットの時刻または長さを確認できません。"; break;
             }
             const std::int64_t packetEnd = packet.packet->pts + packet.packet->duration;
-            const bool overlapsStart = av_compare_ts(packetEnd, in->time_base, start.pts, start.timeBase) > 0;
-            const bool beforeEnd = av_compare_ts(packet.packet->pts, in->time_base, end.pts, end.timeBase) < 0;
+            const bool overlapsStart =
+                av_compare_ts(packetEnd, in->time_base, start.pts, start.timeBase) > 0;
+            const bool beforeEnd =
+                av_compare_ts(packet.packet->pts, in->time_base, end.pts, end.timeBase) < 0;
             if (overlapsStart && beforeEnd) {
-                const auto endAudio = av_rescale_q(end.pts, end.timeBase, in->time_base);
-                if (packet.packet->pts < endAudio && packetEnd > endAudio)
-                    packet.packet->duration = endAudio - packet.packet->pts;
-                if (packet.packet->duration > 0) {
-                    if (!WritePacket(output.context, packet.packet, in, out, startUs, lastDts[slot], result.error)) break;
-                    ++audioPackets;
-                }
+                if (!WritePacket(output.context, packet.packet, in, out, startUs, lastDts[slot], result.error)) break;
+                ++audioPackets;
+                if (av_compare_ts(packetEnd, in->time_base, end.pts, end.timeBase) >= 0)
+                    audioPassedEnd = true;
+            } else if (!beforeEnd) {
+                audioPassedEnd = true;
             }
         }
         av_packet_unref(packet.packet);
@@ -355,8 +396,10 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     if (cancelled.load()) result.cancelled = true;
     if (!result.cancelled && result.error.empty() && !started)
         result.error = L"A地点と一致する安全なIDRパケットがありません。A地点は変更せず保存を中止しました。";
-    if (!result.cancelled && result.error.empty() && started && !foundEnd)
-        result.error = L"B地点と一致する安全なIDRパケットがありません。B地点は変更せず保存を中止しました。";
+    if (!result.cancelled && result.error.empty() && started && !foundBFrame)
+        result.error = L"B地点と一致する映像フレームが見つかりません。B地点は変更せず保存を中止しました。";
+    if (!result.cancelled && result.error.empty() && started && !videoEndClosed && !reachedEof)
+        result.error = L"B地点以降の映像依存関係を確定できませんでした。保存を中止しました。";
     if (!result.cancelled && result.error.empty() && (!started || !videoPackets))
         result.error = L"保存対象の映像パケットがありません。";
     if (!result.cancelled && result.error.empty() && audioIndex >= 0 && !audioPackets)
@@ -369,6 +412,14 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         const int closeResult = avio_closep(&output.context->pb);
         if (closeResult < 0 && result.error.empty())
             result.error = L"一時MP4を正常に閉じられません: " + AvError(closeResult);
+    }
+    if (!result.cancelled && result.error.empty()) {
+        std::wstring patchError;
+        if (!PatchMp4PresentationDuration(tempPath,
+            static_cast<std::uint32_t>(movieTimescale),
+            static_cast<std::uint64_t>(targetDuration), patchError)) {
+            result.error = L"MP4の再生終了位置を確定できません: " + patchError;
+        }
     }
 
     if (result.cancelled || !result.error.empty() || !sourceLock.Unchanged()) {
