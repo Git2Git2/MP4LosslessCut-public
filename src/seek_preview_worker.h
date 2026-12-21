@@ -21,6 +21,7 @@ struct SeekPreviewResult
     double copyMs = 0.0;
     std::uint64_t framesDecoded = 0;
     bool diagnosticClick = false;
+    bool hardwareAccelerated = false;
 };
 
 class SeekPreviewWorker
