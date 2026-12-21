@@ -617,7 +617,7 @@ namespace
         const BoundaryPoint endPoint = g_boundaryB;
         const LosslessSourceIdentity sourceIdentity = g_sourceIdentity;
         try {
-            g_saveThread = std::thread([window, inputPath, outputPath, startPoint, endPoint]() {
+            g_saveThread = std::thread([window, inputPath, outputPath, startPoint, endPoint, sourceIdentity]() {
                 auto* completed = new SaveWorkerResult();
                 try {
                     completed->result = SaveMp4Lossless(inputPath, outputPath,
