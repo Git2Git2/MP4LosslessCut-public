@@ -396,6 +396,13 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
         AudioDiagnostic(L"unsupported WASAPI mix format");
         return;
     }
+    const int outputBytesPerSample = av_get_bytes_per_sample(outputFormat);
+    if (outputBytesPerSample <= 0 ||
+        mixFormat.value->nBlockAlign !=
+            mixFormat.value->nChannels * outputBytesPerSample) {
+        AudioDiagnostic(L"inconsistent WASAPI sample alignment");
+        return;
+    }
 
     AVChannelLayout inputLayout{};
     if (codec.value->ch_layout.nb_channels > 0) {
