@@ -736,8 +736,9 @@ namespace
                 totalMs - owned->seekMs - owned->decodeMs - owned->copyMs - displayMs);
             wchar_t timing[512]{};
             swprintf_s(timing, _countof(timing),
-                L"SEEK_CLICK serial=%llu target=%.3f shown=%.3f seek=%.2fms decode=%.2fms frames=%llu copy=%.2fms setframe=%.2fms other=%.2fms total=%.2fms",
+                L"SEEK_CLICK serial=%llu decoder=%s target=%.3f shown=%.3f seek=%.2fms decode=%.2fms frames=%llu copy=%.2fms setframe=%.2fms other=%.2fms total=%.2fms",
                 static_cast<unsigned long long>(owned->serial),
+                owned->hardwareAccelerated ? L"D3D11VA" : L"software",
                 g_seekPreviewRequestedSeconds, owned->seconds, owned->seekMs,
                 owned->decodeMs, static_cast<unsigned long long>(owned->framesDecoded),
                 owned->copyMs, displayMs, otherMs, totalMs);
