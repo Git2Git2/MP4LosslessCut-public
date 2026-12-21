@@ -152,7 +152,6 @@ namespace
             return false;
         }
         codec.context->pkt_timebase = stream->time_base;
-
         result = avcodec_open2(codec.context, decoder, nullptr);
         if (result < 0)
         {
@@ -160,7 +159,75 @@ namespace
             return false;
         }
 
+        const auto copyFirstFrame = [&]() -> bool
+        {
+            const char* name = av_get_pix_fmt_name(
+                static_cast<AVPixelFormat>(frame.frame->format));
+            pixelFormat = WidenAscii(name ? name : "unknown");
+            const AVPixelFormat format = static_cast<AVPixelFormat>(frame.frame->format);
+            if (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P)
+            {
+                error = L"現在の映像表示が対応していない色形式です: " + pixelFormat;
+                return false;
+            }
+            const int width = frame.frame->width;
+            const int height = frame.frame->height;
+            if (width <= 0 || height <= 0)
+            {
+                error = L"映像フレームの寸法が不正です。";
+                return false;
+            }
+            const int chromaWidth = (width + 1) / 2;
+            const int chromaHeight = (height + 1) / 2;
+            if (!frame.frame->data[0] || !frame.frame->data[1] ||
+                !frame.frame->data[2] ||
+                frame.frame->linesize[0] < width ||
+                frame.frame->linesize[1] < chromaWidth ||
+                frame.frame->linesize[2] < chromaWidth)
+            {
+                error = L"映像フレームの行データが不正です。";
+                return false;
+            }
+            outputFrame.width = width;
+            outputFrame.height = height;
+            outputFrame.fullRange = format == AV_PIX_FMT_YUVJ420P ||
+                frame.frame->color_range == AVCOL_RANGE_JPEG;
+            outputFrame.bt709 = frame.frame->colorspace == AVCOL_SPC_BT709 ||
+                (frame.frame->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
+            outputFrame.y.resize(static_cast<size_t>(width) * height);
+            outputFrame.u.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
+            outputFrame.v.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
+            for (int row = 0; row < height; ++row)
+                std::memcpy(outputFrame.y.data() + static_cast<size_t>(row) * width,
+                    frame.frame->data[0] + static_cast<ptrdiff_t>(row) * frame.frame->linesize[0], width);
+            for (int row = 0; row < chromaHeight; ++row)
+            {
+                std::memcpy(outputFrame.u.data() + static_cast<size_t>(row) * chromaWidth,
+                    frame.frame->data[1] + static_cast<ptrdiff_t>(row) * frame.frame->linesize[1], chromaWidth);
+                std::memcpy(outputFrame.v.data() + static_cast<size_t>(row) * chromaWidth,
+                    frame.frame->data[2] + static_cast<ptrdiff_t>(row) * frame.frame->linesize[2], chromaWidth);
+            }
+            return true;
+        };
+
+        const auto receiveAvailable = [&]() -> int
+        {
+            while (!cancelled.load())
+            {
+                const int receive = avcodec_receive_frame(codec.context, frame.frame);
+                if (receive == 0)
+                    return copyFirstFrame() ? 1 : -1;
+                if (receive == AVERROR(EAGAIN) || receive == AVERROR_EOF)
+                    return 0;
+                error = L"映像フレームをデコードできません: " + AvErrorText(receive);
+                return -1;
+            }
+            error = L"映像デコードはキャンセルされました。";
+            return -1;
+        };
+
         constexpr int kMaximumPackets = 1000;
+        bool reachedEof = false;
         for (int count = 0; count < kMaximumPackets; ++count)
         {
             if (cancelled.load())
@@ -168,78 +235,74 @@ namespace
                 error = L"映像デコードはキャンセルされました。";
                 return false;
             }
-
             result = av_read_frame(format, packet.packet);
+            if (result == AVERROR_EOF)
+            {
+                reachedEof = true;
+                break;
+            }
             if (result < 0)
             {
-                if (result == AVERROR_EOF)
-                    break;
                 error = L"映像デコード用パケットを読み込めません: " + AvErrorText(result);
                 return false;
             }
-
-            if (packet.packet->stream_index == stream->index)
-            {
-                result = avcodec_send_packet(codec.context, packet.packet);
-                av_packet_unref(packet.packet);
-                if (result < 0 && result != AVERROR(EAGAIN))
-                {
-                    error = L"映像パケットをデコーダーへ送れません: " + AvErrorText(result);
-                    return false;
-                }
-
-                result = avcodec_receive_frame(codec.context, frame.frame);
-                if (result == 0)
-                {
-                    const char* name = av_get_pix_fmt_name(
-                        static_cast<AVPixelFormat>(frame.frame->format));
-                    pixelFormat = WidenAscii(name ? name : "unknown");
-                    const AVPixelFormat format = static_cast<AVPixelFormat>(frame.frame->format);
-                    if (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) {
-                        error = L"現在の映像表示が対応していない色形式です: " + pixelFormat;
-                        return false;
-                    }
-                    const int width = frame.frame->width;
-                    const int height = frame.frame->height;
-                    const int chromaWidth = (width + 1) / 2;
-                    const int chromaHeight = (height + 1) / 2;
-                    if (frame.frame->linesize[0] < width ||
-                        frame.frame->linesize[1] < chromaWidth ||
-                        frame.frame->linesize[2] < chromaWidth) {
-                        error = L"映像フレームの行データが不正です。";
-                        return false;
-                    }
-                    outputFrame.width = width;
-                    outputFrame.height = height;
-                    outputFrame.fullRange = format == AV_PIX_FMT_YUVJ420P ||
-                        frame.frame->color_range == AVCOL_RANGE_JPEG;
-                    outputFrame.bt709 = frame.frame->colorspace == AVCOL_SPC_BT709 ||
-                        (frame.frame->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
-                    outputFrame.y.resize(static_cast<size_t>(width) * height);
-                    outputFrame.u.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
-                    outputFrame.v.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
-                    for (int row = 0; row < height; ++row)
-                        std::memcpy(outputFrame.y.data() + static_cast<size_t>(row) * width,
-                            frame.frame->data[0] + static_cast<ptrdiff_t>(row) * frame.frame->linesize[0], width);
-                    for (int row = 0; row < chromaHeight; ++row) {
-                        std::memcpy(outputFrame.u.data() + static_cast<size_t>(row) * chromaWidth,
-                            frame.frame->data[1] + static_cast<ptrdiff_t>(row) * frame.frame->linesize[1], chromaWidth);
-                        std::memcpy(outputFrame.v.data() + static_cast<size_t>(row) * chromaWidth,
-                            frame.frame->data[2] + static_cast<ptrdiff_t>(row) * frame.frame->linesize[2], chromaWidth);
-                    }
-                    return true;
-                }
-                if (result != AVERROR(EAGAIN) && result != AVERROR_EOF)
-                {
-                    error = L"映像フレームをデコードできません: " + AvErrorText(result);
-                    return false;
-                }
-            }
-            else
+            if (packet.packet->stream_index != stream->index)
             {
                 av_packet_unref(packet.packet);
+                continue;
             }
+
+            int send = avcodec_send_packet(codec.context, packet.packet);
+            while (send == AVERROR(EAGAIN) && !cancelled.load())
+            {
+                const int received = receiveAvailable();
+                if (received != 0)
+                    return received > 0;
+                send = avcodec_send_packet(codec.context, packet.packet);
+            }
+            if (cancelled.load())
+            {
+                error = L"映像デコードはキャンセルされました。";
+                return false;
+            }
+            if (send < 0)
+            {
+                error = L"映像パケットをデコーダーへ送れません: " + AvErrorText(send);
+                return false;
+            }
+            av_packet_unref(packet.packet);
+            const int received = receiveAvailable();
+            if (received != 0)
+                return received > 0;
         }
+
+        if (!reachedEof)
+        {
+            error = L"先頭の映像フレームを取得できませんでした。";
+            return false;
+        }
+
+        int flush = avcodec_send_packet(codec.context, nullptr);
+        while (flush == AVERROR(EAGAIN) && !cancelled.load())
+        {
+            const int received = receiveAvailable();
+            if (received != 0)
+                return received > 0;
+            flush = avcodec_send_packet(codec.context, nullptr);
+        }
+        if (cancelled.load())
+        {
+            error = L"映像デコードはキャンセルされました。";
+            return false;
+        }
+        if (flush < 0 && flush != AVERROR_EOF)
+        {
+            error = L"映像デコーダーを終了できません: " + AvErrorText(flush);
+            return false;
+        }
+        const int received = receiveAvailable();
+        if (received != 0)
+            return received > 0;
 
         error = L"先頭の映像フレームを取得できませんでした。";
         return false;

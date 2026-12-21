@@ -310,8 +310,10 @@ void SeekPreviewWorker::Run(std::wstring path)
         const long double targetWide =
             static_cast<long double>(targetSeconds) * AV_TIME_BASE;
         if (targetWide < 0.0L ||
-            targetWide > static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
+            targetWide > static_cast<long double>(std::numeric_limits<std::int64_t>::max())) {
+            requestActive_.store(false);
             continue;
+        }
         const std::int64_t targetUs = static_cast<std::int64_t>(targetWide);
         const std::int64_t targetTimestamp = origin +
             av_rescale_q(targetUs, AV_TIME_BASE_Q, stream->time_base);
@@ -356,11 +358,42 @@ void SeekPreviewWorker::Run(std::wstring path)
         }
         bool found = false;
 
-        while (!stopping_.load() && !cancelActive_.load() &&
-            av_read_frame(format.value, packet) >= 0) {
+        int readResult = 0;
+        while (!stopping_.load() && !cancelActive_.load()) {
+            readResult = av_read_frame(format.value, packet);
+            if (readResult < 0)
+                break;
             bool stopDecode = false;
             if (packet->stream_index == videoIndex) {
-                const int send = avcodec_send_packet(codec.value, packet);
+                int send = avcodec_send_packet(codec.value, packet);
+                while (send == AVERROR(EAGAIN) &&
+                    !stopping_.load() && !cancelActive_.load()) {
+                    bool drained = false;
+                    while (!stopping_.load() && !cancelActive_.load()) {
+                        const int pending = avcodec_receive_frame(codec.value, frame);
+                        if (pending == AVERROR(EAGAIN) || pending == AVERROR_EOF)
+                            break;
+                        if (pending < 0) {
+                            stopDecode = true;
+                            break;
+                        }
+                        drained = true;
+                        const std::int64_t pts = frame->best_effort_timestamp;
+                        if (pts != AV_NOPTS_VALUE) {
+                            const std::int64_t frameUs =
+                                av_rescale_q(pts, stream->time_base, AV_TIME_BASE_Q) - originUs;
+                            av_frame_unref(lastFrame);
+                            if (av_frame_ref(lastFrame, frame) >= 0) {
+                                haveLast = true;
+                                lastFrameUs = frameUs;
+                            }
+                        }
+                        av_frame_unref(frame);
+                    }
+                    if (stopDecode || !drained)
+                        break;
+                    send = avcodec_send_packet(codec.value, packet);
+                }
                 if (send < 0) {
                     stopDecode = true;
                 } else {
@@ -446,8 +479,35 @@ void SeekPreviewWorker::Run(std::wstring path)
             if (stopDecode || found) break;
         }
 
-        if (!found && !stopping_.load() && !cancelActive_.load()) {
-            const int flush = avcodec_send_packet(codec.value, nullptr);
+        const bool reachedEof = readResult == AVERROR_EOF;
+        const bool readFailed = readResult < 0 && !reachedEof &&
+            !stopping_.load() && !cancelActive_.load();
+        if (!found && reachedEof && !stopping_.load() && !cancelActive_.load()) {
+            int flush = avcodec_send_packet(codec.value, nullptr);
+            while (flush == AVERROR(EAGAIN) &&
+                !stopping_.load() && !cancelActive_.load()) {
+                bool drained = false;
+                while (!stopping_.load() && !cancelActive_.load()) {
+                    const int pending = avcodec_receive_frame(codec.value, frame);
+                    if (pending == AVERROR(EAGAIN) || pending == AVERROR_EOF)
+                        break;
+                    if (pending < 0) break;
+                    drained = true;
+                    const std::int64_t pts = frame->best_effort_timestamp;
+                    if (pts != AV_NOPTS_VALUE) {
+                        const std::int64_t frameUs =
+                            av_rescale_q(pts, stream->time_base, AV_TIME_BASE_Q) - originUs;
+                        av_frame_unref(lastFrame);
+                        if (av_frame_ref(lastFrame, frame) >= 0) {
+                            haveLast = true;
+                            lastFrameUs = frameUs;
+                        }
+                    }
+                    av_frame_unref(frame);
+                }
+                if (!drained) break;
+                flush = avcodec_send_packet(codec.value, nullptr);
+            }
             if (flush >= 0 || flush == AVERROR_EOF) {
                 while (!stopping_.load() && !cancelActive_.load()) {
                     const int receive = avcodec_receive_frame(codec.value, frame);
@@ -502,7 +562,8 @@ void SeekPreviewWorker::Run(std::wstring path)
             }
         }
 
-        if (!found && haveLast && !stopping_.load() && !cancelActive_.load() &&
+        if (!found && reachedEof && !readFailed && haveLast &&
+            !stopping_.load() && !cancelActive_.load() &&
             latestSerial_.load() == serial) {
             auto result = std::unique_ptr<SeekPreviewResult>(
                 new (std::nothrow) SeekPreviewResult());
@@ -517,7 +578,7 @@ void SeekPreviewWorker::Run(std::wstring path)
                     delete raw;
             }
         }
-        if (cancelActive_.load())
+        if (cancelActive_.load() || readFailed)
             decoderPositionValid = false;
         requestActive_.store(false);
     }

@@ -256,16 +256,22 @@ namespace
 
         const auto whole = static_cast<std::int64_t>(seconds);
         const auto total = static_cast<std::int64_t>(g_durationSeconds);
-        wchar_t timeText[96]{};
-        swprintf_s(timeText, _countof(timeText),
-            L"%02lld:%02lld:%02lld / %02lld:%02lld:%02lld",
-            static_cast<long long>(whole / 3600),
-            static_cast<long long>((whole / 60) % 60),
-            static_cast<long long>(whole % 60),
-            static_cast<long long>(total / 3600),
-            static_cast<long long>((total / 60) % 60),
-            static_cast<long long>(total % 60));
-        SetWindowTextW(g_timeLabel, timeText);
+        static std::int64_t lastDisplayedWhole = -1;
+        static std::int64_t lastDisplayedTotal = -1;
+        if (whole != lastDisplayedWhole || total != lastDisplayedTotal) {
+            wchar_t timeText[96]{};
+            swprintf_s(timeText, _countof(timeText),
+                L"%02lld:%02lld:%02lld / %02lld:%02lld:%02lld",
+                static_cast<long long>(whole / 3600),
+                static_cast<long long>((whole / 60) % 60),
+                static_cast<long long>(whole % 60),
+                static_cast<long long>(total / 3600),
+                static_cast<long long>((total / 60) % 60),
+                static_cast<long long>(total % 60));
+            SetWindowTextW(g_timeLabel, timeText);
+            lastDisplayedWhole = whole;
+            lastDisplayedTotal = total;
+        }
     }
 
     std::wstring FormatBoundaryTime(const BoundaryPoint& point)
