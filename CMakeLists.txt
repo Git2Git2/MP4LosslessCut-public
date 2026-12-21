@@ -81,6 +81,7 @@ if(BUILD_TESTING)
     if(MSVC)
         target_compile_options(stage6_nal_tests PRIVATE /W4 /permissive- /utf-8)
         target_compile_options(stage6_navigation_tests PRIVATE /W4 /permissive- /utf-8)
+        target_compile_options(stage7_packet_copy_tests PRIVATE /W4 /permissive- /utf-8)
     endif()
 endif()
 
