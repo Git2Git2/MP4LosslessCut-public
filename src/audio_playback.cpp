@@ -21,6 +21,8 @@ extern "C" {
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
+#include <limits>
 #include <exception>
 #include <vector>
 
@@ -158,57 +160,114 @@ namespace
         return true;
     }
 
+    bool ConvertAndAppend(
+        SwrContext* resampler, int outputChannels, AVSampleFormat outputFormat,
+        const uint8_t** input, int inputSamples, std::vector<uint8_t>& pending)
+    {
+        const int capacity = swr_get_out_samples(resampler, inputSamples);
+        if (capacity < 0) return false;
+        if (capacity == 0) return true;
+
+        const int bytesPerSample = av_get_bytes_per_sample(outputFormat);
+        if (bytesPerSample <= 0) return false;
+        const size_t channels = static_cast<size_t>(outputChannels);
+        const size_t samples = static_cast<size_t>(capacity);
+        const size_t bytesPerSampleSize = static_cast<size_t>(bytesPerSample);
+        if (channels > (std::numeric_limits<size_t>::max)() / bytesPerSampleSize ||
+            samples > (std::numeric_limits<size_t>::max)() /
+                (channels * bytesPerSampleSize))
+            return false;
+        const size_t maximumBytes = samples * channels * bytesPerSampleSize;
+        const size_t oldSize = pending.size();
+        if (maximumBytes > pending.max_size() - oldSize)
+            return false;
+
+        pending.resize(oldSize + maximumBytes);
+        uint8_t* outputPlanes[] = { pending.data() + oldSize };
+        const int convertedSamples = swr_convert(
+            resampler, outputPlanes, capacity, input, inputSamples);
+        if (convertedSamples < 0) {
+            pending.resize(oldSize);
+            return false;
+        }
+
+        const int actualBytes = av_samples_get_buffer_size(nullptr, outputChannels,
+            convertedSamples, outputFormat, 1);
+        if (actualBytes < 0 ||
+            static_cast<size_t>(actualBytes) > maximumBytes) {
+            pending.resize(oldSize);
+            return false;
+        }
+        pending.resize(oldSize + static_cast<size_t>(actualBytes));
+        return true;
+    }
+
     bool FlushResampler(
         SwrContext* resampler, int outputChannels, AVSampleFormat outputFormat,
         std::vector<uint8_t>& pending)
     {
-        const int capacity = swr_get_out_samples(resampler, 0);
-        if (capacity <= 0) return true;
-        uint8_t* converted = nullptr;
-        int lineSize = 0;
-        if (av_samples_alloc(&converted, &lineSize, outputChannels, capacity,
-            outputFormat, 1) < 0) return false;
-        uint8_t* outputPlanes[] = { converted };
-        const int samples = swr_convert(resampler, outputPlanes, capacity, nullptr, 0);
-        if (samples < 0) {
-            av_freep(&converted);
-            return false;
-        }
-        const int bytes = av_samples_get_buffer_size(nullptr, outputChannels,
-            samples, outputFormat, 1);
-        if (bytes > 0)
-            pending.insert(pending.end(), converted, converted + bytes);
-        av_freep(&converted);
-        return true;
+        return ConvertAndAppend(resampler, outputChannels, outputFormat,
+            nullptr, 0, pending);
     }
 
     bool DecodeAndQueue(
         AVCodecContext* codec, SwrContext* resampler, AVFrame* frame,
         int outputChannels, AVSampleFormat outputFormat,
         std::vector<uint8_t>& pending)
-    {
-        const int capacity = swr_get_out_samples(resampler, frame->nb_samples);
-        if (capacity <= 0) return true;
+    { 
+        int inputSamples = frame->nb_samples;
+        if (inputSamples <= 0) return true;
 
-        uint8_t* converted = nullptr;
-        int lineSize = 0;
-        if (av_samples_alloc(&converted, &lineSize, outputChannels, capacity,
-            outputFormat, 1) < 0) return false;
-
-        uint8_t* outputPlanes[] = { converted };
-        const int samples = swr_convert(resampler, outputPlanes, capacity,
-            const_cast<const uint8_t**>(frame->extended_data), frame->nb_samples);
-        if (samples < 0) {
-            av_freep(&converted);
+        const int inputRate = frame->sample_rate > 0
+            ? frame->sample_rate : codec->sample_rate;
+        const AVSampleFormat inputFormat = static_cast<AVSampleFormat>(frame->format);
+        const int inputChannels = frame->ch_layout.nb_channels > 0
+            ? frame->ch_layout.nb_channels : codec->ch_layout.nb_channels;
+        const int bytesPerSample = av_get_bytes_per_sample(inputFormat);
+        if (inputRate <= 0 || inputChannels <= 0 || bytesPerSample <= 0)
             return false;
+
+        int skipSamples = 0;
+        if (startSeconds > 0.0) {
+            const int64_t timestamp = frame->best_effort_timestamp;
+            if (timestamp == AV_NOPTS_VALUE)
+                return true;
+            const int64_t streamStart = stream->start_time != AV_NOPTS_VALUE
+                ? stream->start_time : 0;
+            const double frameStart = static_cast<double>(timestamp - streamStart) *
+                av_q2d(stream->time_base);
+            const double frameEnd = frameStart +
+                static_cast<double>(inputSamples) / inputRate;
+            if (frameEnd <= startSeconds)
+                return true;
+            if (frameStart < startSeconds) {
+                const double exactSkip = (startSeconds - frameStart) * inputRate;
+                skipSamples = static_cast<int>(std::ceil(exactSkip - 1e-9));
+                skipSamples = (std::clamp)(skipSamples, 0, inputSamples);
+            }
+        }
+        inputSamples -= skipSamples;
+        if (inputSamples <= 0) return true;
+
+        const uint8_t** inputData =
+            const_cast<const uint8_t**>(frame->extended_data);
+        std::vector<const uint8_t*> trimmedInput;
+        if (skipSamples > 0) {
+            const bool planar = av_sample_fmt_is_planar(inputFormat) != 0;
+            const int planeCount = planar ? inputChannels : 1;
+            trimmedInput.resize(static_cast<size_t>(planeCount));
+            const size_t byteOffset = static_cast<size_t>(skipSamples) *
+                bytesPerSample * (planar ? 1u : static_cast<size_t>(inputChannels));
+            for (int plane = 0; plane < planeCount; ++plane) {
+                if (!frame->extended_data[plane]) return false;
+                trimmedInput[static_cast<size_t>(plane)] =
+                    frame->extended_data[plane] + byteOffset;
+            }
+            inputData = trimmedInput.data();
         }
 
-        const int bytes = av_samples_get_buffer_size(nullptr, outputChannels,
-            samples, outputFormat, 1);
-        if (bytes > 0)
-            pending.insert(pending.end(), converted, converted + bytes);
-        av_freep(&converted);
-        return true;
+        return ConvertAndAppend(resampler, outputChannels, outputFormat,
+            inputData, inputSamples, pending);
     }
 }
 
@@ -400,48 +459,105 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
             clientPaused = false;
         }
 
-        // Decode ahead only until the bounded PCM queue has enough data.
+        // Decode one packet at a time. If send_packet reports EAGAIN, drain
+        // decoder output and retry the same still-owned packet.
+        auto drainDecoder = [&](bool& reachedEof) -> bool {
+            reachedEof = false;
+            while (!stopping_.load()) {
+                const int receiveResult = avcodec_receive_frame(codec.value, frame.value);
+                if (receiveResult == AVERROR(EAGAIN)) return true;
+                if (receiveResult == AVERROR_EOF) {
+                    reachedEof = true;
+                    return true;
+                }
+                if (receiveResult < 0 ||
+                    !DecodeAndQueue(codec.value, stream, startSeconds,
+                        resampler.value, frame.value, mixFormat->nChannels,
+                        outputFormat, pending))
+                    return false;
+                av_frame_unref(frame.value);
+            }
+            return true;
+        };
+
         while (!inputEnded && !stopping_.load() &&
             queuedBytes() < maxQueuedBytes) {
             const int readResult = av_read_frame(format.value, packet.value);
             if (readResult < 0) {
                 inputEnded = true;
+                if (readResult != AVERROR_EOF)
+                    AudioDiagnostic(L"input read failed before end of file");
                 break;
             }
-            if (packet.value->stream_index == audioIndex) {
-                int sendResult = avcodec_send_packet(codec.value, packet.value);
+
+            if (packet.value->stream_index != audioIndex) {
                 av_packet_unref(packet.value);
-                if (sendResult < 0 && sendResult != AVERROR(EAGAIN)) {
-                    inputEnded = true;
-                    break;
-                }
-                while (!stopping_.load()) {
-                    const int receiveResult = avcodec_receive_frame(codec.value, frame.value);
-                    if (receiveResult == AVERROR(EAGAIN) || receiveResult == AVERROR_EOF)
-                        break;
-                    if (receiveResult < 0 ||
-                        !DecodeAndQueue(codec.value, resampler.value, frame.value,
-                            mixFormat->nChannels, outputFormat, pending)) {
+                continue;
+            }
+
+            bool packetAccepted = false;
+            while (!stopping_.load() && !packetAccepted) {
+                const int sendResult = avcodec_send_packet(codec.value, packet.value);
+                if (sendResult == AVERROR(EAGAIN)) {
+                    bool reachedEof = false;
+                    if (!drainDecoder(reachedEof) || reachedEof) {
+                        AudioDiagnostic(L"decoder could not accept a pending audio packet");
                         inputEnded = true;
                         break;
                     }
-                    av_frame_unref(frame.value);
-                    if (queuedBytes() >= maxQueuedBytes) break;
+                    continue;
                 }
-            } else {
+                if (sendResult < 0) {
+                    AudioDiagnostic(L"audio packet submission failed");
+                    inputEnded = true;
+                    break;
+                }
+
+                packetAccepted = true;
                 av_packet_unref(packet.value);
+                bool reachedEof = false;
+                if (!drainDecoder(reachedEof)) {
+                    AudioDiagnostic(L"audio frame decoding failed");
+                    inputEnded = true;
+                } else if (reachedEof) {
+                    inputEnded = true;
+                }
             }
+            if (!packetAccepted)
+                av_packet_unref(packet.value);
         }
 
         if (inputEnded && !decoderFlushed && !stopping_.load()) {
-            avcodec_send_packet(codec.value, nullptr);
-            while (!stopping_.load()) {
-                const int receiveResult = avcodec_receive_frame(codec.value, frame.value);
-                if (receiveResult == AVERROR(EAGAIN) || receiveResult == AVERROR_EOF) break;
-                if (receiveResult < 0 ||
-                    !DecodeAndQueue(codec.value, resampler.value, frame.value,
-                        mixFormat->nChannels, outputFormat, pending)) break;
-                av_frame_unref(frame.value);
+            bool flushAccepted = false;
+            while (!stopping_.load() && !flushAccepted) {
+                const int flushResult = avcodec_send_packet(codec.value, nullptr);
+                if (flushResult == AVERROR(EAGAIN)) {
+                    bool reachedEof = false;
+                    if (!drainDecoder(reachedEof)) {
+                        AudioDiagnostic(L"audio decoder drain failed before flush");
+                        break;
+                    }
+                    if (reachedEof) {
+                        flushAccepted = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (flushResult == AVERROR_EOF) {
+                    flushAccepted = true;
+                    break;
+                }
+                if (flushResult < 0) {
+                    AudioDiagnostic(L"audio decoder flush submission failed");
+                    break;
+                }
+                flushAccepted = true;
+            }
+
+            if (flushAccepted) {
+                bool reachedEof = false;
+                if (!drainDecoder(reachedEof))
+                    AudioDiagnostic(L"audio decoder final drain failed");
             }
             if (!FlushResampler(resampler.value, mixFormat->nChannels,
                 outputFormat, pending)) {
