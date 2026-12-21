@@ -8,6 +8,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/mathematics.h>
 }
 
@@ -106,6 +107,38 @@ namespace
         AVCodecContext* value = nullptr;
         ~PreviewCodec() { avcodec_free_context(&value); }
     };
+
+    struct PreviewHardwareState
+    {
+        AVPixelFormat pixelFormat = AV_PIX_FMT_NONE;
+    };
+
+    AVPixelFormat SelectPreviewHardwareFormat(AVCodecContext* context,
+        const AVPixelFormat* formats)
+    {
+        const auto* state = static_cast<const PreviewHardwareState*>(context->opaque);
+        if (state && formats) {
+            for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format) {
+                if (*format == state->pixelFormat)
+                    return *format;
+            }
+        }
+        return formats ? formats[0] : AV_PIX_FMT_NONE;
+    }
+
+    bool CopyPreviewFrameForDecoder(const AVFrame* source, AVFrame* transferFrame,
+        AVPixelFormat hardwareFormat, VideoFrame& output)
+    {
+        if (source && source->format == hardwareFormat &&
+            hardwareFormat != AV_PIX_FMT_NONE) {
+            if (!transferFrame || av_hwframe_transfer_data(transferFrame, source, 0) < 0)
+                return false;
+            const bool copied = CopyPreviewFrame(transferFrame, output);
+            av_frame_unref(transferFrame);
+            return copied;
+        }
+        return CopyPreviewFrame(source, output);
+    }
 }
 
 SeekPreviewWorker::~SeekPreviewWorker() { Stop(); }
@@ -192,19 +225,65 @@ void SeekPreviewWorker::Run(std::wstring path)
     if (!decoder) return;
 
     PreviewCodec codec;
+    PreviewHardwareState hardwareState;
+    AVBufferRef* hardwareDevice = nullptr;
+    for (int index = 0;; ++index) {
+        const AVCodecHWConfig* config = avcodec_get_hw_config(decoder, index);
+        if (!config) break;
+        if (config->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
+            (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+            hardwareState.pixelFormat = config->pix_fmt;
+            if (av_hwdevice_ctx_create(&hardwareDevice, AV_HWDEVICE_TYPE_D3D11VA,
+                nullptr, nullptr, 0) < 0) {
+                hardwareState.pixelFormat = AV_PIX_FMT_NONE;
+                hardwareDevice = nullptr;
+            }
+            break;
+        }
+    }
+
     codec.value = avcodec_alloc_context3(decoder);
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     AVFrame* lastFrame = av_frame_alloc();
-    if (!codec.value || !packet || !frame || !lastFrame ||
-        avcodec_parameters_to_context(codec.value, stream->codecpar) < 0 ||
-        avcodec_open2(codec.value, decoder, nullptr) < 0) {
+    AVFrame* transferFrame = av_frame_alloc();
+    bool decoderOpened = false;
+    if (codec.value &&
+        avcodec_parameters_to_context(codec.value, stream->codecpar) >= 0) {
+        codec.value->pkt_timebase = stream->time_base;
+        // Let FFmpeg select its optimal decoder thread count and use both
+        // frame- and slice-level parallelism where the codec supports them.
+        codec.value->thread_count = 0;
+        codec.value->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+        if (hardwareDevice && hardwareState.pixelFormat != AV_PIX_FMT_NONE) {
+            codec.value->opaque = &hardwareState;
+            codec.value->get_format = SelectPreviewHardwareFormat;
+            codec.value->hw_device_ctx = av_buffer_ref(hardwareDevice);
+        }
+        decoderOpened = avcodec_open2(codec.value, decoder, nullptr) >= 0;
+    }
+    if (!decoderOpened && hardwareDevice) {
+        // Hardware initialization is optional. Recreate a clean software
+        // decoder when D3D11VA is unavailable for this stream or driver.
+        avcodec_free_context(&codec.value);
+        codec.value = avcodec_alloc_context3(decoder);
+        hardwareState.pixelFormat = AV_PIX_FMT_NONE;
+        if (codec.value &&
+            avcodec_parameters_to_context(codec.value, stream->codecpar) >= 0) {
+            codec.value->pkt_timebase = stream->time_base;
+            codec.value->thread_count = 0;
+            codec.value->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+            decoderOpened = avcodec_open2(codec.value, decoder, nullptr) >= 0;
+        }
+    }
+    av_buffer_unref(&hardwareDevice);
+    if (!decoderOpened || !packet || !frame || !lastFrame || !transferFrame) {
         av_packet_free(&packet);
         av_frame_free(&frame);
         av_frame_free(&lastFrame);
+        av_frame_free(&transferFrame);
         return;
     }
-    codec.value->pkt_timebase = stream->time_base;
     const std::int64_t origin = stream->start_time != AV_NOPTS_VALUE
         ? stream->start_time : 0;
     const std::int64_t originUs = av_rescale_q(origin, stream->time_base, AV_TIME_BASE_Q);
@@ -270,7 +349,7 @@ void SeekPreviewWorker::Run(std::wstring path)
             const std::uint64_t copyStartedNs = SteadyNowNs();
             auto result = std::unique_ptr<SeekPreviewResult>(
                 new (std::nothrow) SeekPreviewResult());
-            const bool copied = result && CopyPreviewFrame(lastFrame, result->frame);
+            const bool copied = result && CopyPreviewFrameForDecoder(lastFrame, transferFrame, hardwareState.pixelFormat, result->frame);
             copyMs = ElapsedMs(copyStartedNs);
             if (copied) {
                 result->requestStartedNs = requestStartedNs;
@@ -328,7 +407,7 @@ void SeekPreviewWorker::Run(std::wstring path)
                             const std::uint64_t copyStartedNs = SteadyNowNs();
                             auto result = std::unique_ptr<SeekPreviewResult>(
                                 new (std::nothrow) SeekPreviewResult());
-                            const bool copied = result && CopyPreviewFrame(selectedFrame, result->frame);
+                            const bool copied = result && CopyPreviewFrameForDecoder(selectedFrame, transferFrame, hardwareState.pixelFormat, result->frame);
                             copyMs = ElapsedMs(copyStartedNs);
                             if (copied) {
                                 result->requestStartedNs = requestStartedNs;
@@ -420,7 +499,7 @@ void SeekPreviewWorker::Run(std::wstring path)
                             const std::uint64_t copyStartedNs = SteadyNowNs();
                             auto result = std::unique_ptr<SeekPreviewResult>(
                                 new (std::nothrow) SeekPreviewResult());
-                            const bool copied = result && CopyPreviewFrame(selectedFrame, result->frame);
+                            const bool copied = result && CopyPreviewFrameForDecoder(selectedFrame, transferFrame, hardwareState.pixelFormat, result->frame);
                             copyMs = ElapsedMs(copyStartedNs);
                             if (copied) {
                                 result->requestStartedNs = requestStartedNs;
@@ -466,7 +545,7 @@ void SeekPreviewWorker::Run(std::wstring path)
             const std::uint64_t copyStartedNs = SteadyNowNs();
             auto result = std::unique_ptr<SeekPreviewResult>(
                 new (std::nothrow) SeekPreviewResult());
-            const bool copied = result && CopyPreviewFrame(lastFrame, result->frame);
+            const bool copied = result && CopyPreviewFrameForDecoder(lastFrame, transferFrame, hardwareState.pixelFormat, result->frame);
             copyMs = ElapsedMs(copyStartedNs);
             if (copied) {
                 result->requestStartedNs = requestStartedNs;
@@ -492,4 +571,5 @@ void SeekPreviewWorker::Run(std::wstring path)
     av_packet_free(&packet);
     av_frame_free(&frame);
     av_frame_free(&lastFrame);
+    av_frame_free(&transferFrame);
 }
