@@ -102,6 +102,17 @@ namespace
         ~SwrOwner() { swr_free(&value); }
     };
 
+    struct AudioEventOwner
+    {
+        HANDLE value = nullptr;
+        ~AudioEventOwner() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    };
+    struct WaveFormatOwner
+    {
+        WAVEFORMATEX* value = nullptr;
+        ~WaveFormatOwner() { if (value) CoTaskMemFree(value); }
+    };
+
     bool GetOutputSampleFormat(const WAVEFORMATEX* format, AVSampleFormat& sampleFormat)
     {
         if (!format) return false;
@@ -368,24 +379,20 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
 
     ComPtr<IAudioClient> audioClient;
     ComPtr<IAudioRenderClient> renderClient;
-    HANDLE audioEvent = nullptr;
-    WAVEFORMATEX* mixFormat = nullptr;
+    AudioEventOwner audioEvent;
+    WaveFormatOwner mixFormat;
     UINT32 bufferFrames = 0;
     const bool wasapiReady = OpenWasapi(audioClient, renderClient,
-        audioEvent, mixFormat, bufferFrames);
+        audioEvent.value, mixFormat.value, bufferFrames);
     if (!wasapiReady) {
         AudioDiagnostic(L"WASAPI initialization failed");
-        if (mixFormat) CoTaskMemFree(mixFormat);
-        if (audioEvent) CloseHandle(audioEvent);
         return;
     }
 
     AVSampleFormat outputFormat{};
-    if (!GetOutputSampleFormat(mixFormat, outputFormat) ||
-        mixFormat->nChannels == 0 || mixFormat->nSamplesPerSec == 0 ||
-        mixFormat->nBlockAlign == 0) {
-        CoTaskMemFree(mixFormat);
-        CloseHandle(audioEvent);
+    if (!GetOutputSampleFormat(mixFormat.value, outputFormat) ||
+        mixFormat.value->nChannels == 0 || mixFormat.value->nSamplesPerSec == 0 ||
+        mixFormat.value->nBlockAlign == 0) {
         AudioDiagnostic(L"unsupported WASAPI mix format");
         return;
     }
@@ -393,25 +400,21 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
     AVChannelLayout inputLayout{};
     if (codec.value->ch_layout.nb_channels > 0) {
         if (av_channel_layout_copy(&inputLayout, &codec.value->ch_layout) < 0) {
-            CoTaskMemFree(mixFormat);
-            CloseHandle(audioEvent);
             return;
         }
     } else {
         av_channel_layout_default(&inputLayout, 2);
     }
     AVChannelLayout outputLayout{};
-    av_channel_layout_default(&outputLayout, mixFormat->nChannels);
+    av_channel_layout_default(&outputLayout, mixFormat.value->nChannels);
 
     SwrOwner resampler;
     if (swr_alloc_set_opts2(&resampler.value,
-        &outputLayout, outputFormat, static_cast<int>(mixFormat->nSamplesPerSec),
+        &outputLayout, outputFormat, static_cast<int>(mixFormat.value->nSamplesPerSec),
         &inputLayout, codec.value->sample_fmt, codec.value->sample_rate,
         0, nullptr) < 0 || !resampler.value || swr_init(resampler.value) < 0) {
         av_channel_layout_uninit(&outputLayout);
         av_channel_layout_uninit(&inputLayout);
-        CoTaskMemFree(mixFormat);
-        CloseHandle(audioEvent);
         AudioDiagnostic(L"resampler initialization failed");
         return;
     }
@@ -422,13 +425,11 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
     while (startGate_ && !stopping_.load() && !startGate_->released.load())
         Sleep(2);
     if (stopping_.load()) {
-        if (audioEvent) CloseHandle(audioEvent);
-        if (mixFormat) CoTaskMemFree(mixFormat);
         return;
     }
 
-    const size_t bytesPerFrame = mixFormat->nBlockAlign;
-    const size_t maxQueuedBytes = static_cast<size_t>(mixFormat->nSamplesPerSec) *
+    const size_t bytesPerFrame = mixFormat.value->nBlockAlign;
+    const size_t maxQueuedBytes = static_cast<size_t>(mixFormat.value->nSamplesPerSec) *
         bytesPerFrame / 2; // Bound queued audio to approximately 500 ms.
     std::vector<uint8_t> pending;
     size_t pendingOffset = 0;
@@ -452,7 +453,7 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                 audioClient->Stop();
                 clientPaused = true;
             }
-            WaitForSingleObject(audioEvent, 20);
+            WaitForSingleObject(audioEvent.value, 20);
             continue;
         }
         if (clientPaused) {
@@ -473,7 +474,7 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                 }
                 if (receiveResult < 0 ||
                     !DecodeAndQueue(codec.value, stream, startSeconds,
-                        resampler.value, frame.value, mixFormat->nChannels,
+                        resampler.value, frame.value, mixFormat.value->nChannels,
                         outputFormat, pending))
                     return false;
                 av_frame_unref(frame.value);
@@ -560,7 +561,7 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                 if (!drainDecoder(reachedEof))
                     AudioDiagnostic(L"audio decoder final drain failed");
             }
-            if (!FlushResampler(resampler.value, mixFormat->nChannels,
+            if (!FlushResampler(resampler.value, mixFormat.value->nChannels,
                 outputFormat, pending)) {
                 AudioDiagnostic(L"resampler flush failed");
                 break;
@@ -569,7 +570,7 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
         }
 
         if (!clientStarted &&
-            (queuedBytes() >= bytesPerFrame * static_cast<size_t>(mixFormat->nSamplesPerSec / 10) ||
+            (queuedBytes() >= bytesPerFrame * static_cast<size_t>(mixFormat.value->nSamplesPerSec / 10) ||
              (inputEnded && queuedBytes() > 0))) {
             if (FAILED(audioClient->Start())) break;
             clientStarted = true;
@@ -577,7 +578,7 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
         }
 
         if (clientStarted) {
-            const DWORD waitResult = WaitForSingleObject(audioEvent, 20);
+            const DWORD waitResult = WaitForSingleObject(audioEvent.value, 20);
             if (waitResult == WAIT_FAILED) break;
 
             UINT32 padding = 0;
@@ -601,7 +602,7 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
             if (SUCCEEDED(audioClient->GetCurrentPadding(&currentPadding))) {
                 const uint64_t playedFrames = submittedFrames > currentPadding
                     ? submittedFrames - currentPadding : 0;
-                clockSeconds_.store(startSeconds + static_cast<double>(playedFrames) / mixFormat->nSamplesPerSec);
+                clockSeconds_.store(startSeconds + static_cast<double>(playedFrames) / mixFormat.value->nSamplesPerSec);
             }
             if (inputEnded && decoderFlushed && queuedBytes() == 0 && currentPadding == 0)
                 break;
@@ -612,8 +613,6 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
 
     clockActive_.store(false);
     if (clientStarted) audioClient->Stop();
-    if (audioEvent) CloseHandle(audioEvent);
-    if (mixFormat) CoTaskMemFree(mixFormat);
     } catch (const std::exception&) {
         clockActive_.store(false);
         AudioDiagnostic(L"worker caught a standard C++ exception");
