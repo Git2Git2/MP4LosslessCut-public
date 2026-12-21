@@ -19,7 +19,6 @@ extern "C"
 }
 
 #include <algorithm>
-#include <chrono>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -713,37 +712,6 @@ namespace
         }
         g_seekPreviewDisplayedSerial = owned->serial;
 
-        const std::uint64_t displayStartedNs = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count());
-        std::wstring error;
-        if (!g_videoRenderer.SetFrame(owned->frame, error)) {
-            SetStatusMessage(error.c_str());
-            if (g_seekPreviewPendingCommit) StopSeekPreview(GetParent(g_seekBar));
-            return;
-        }
-        if (g_seekPreviewPendingCommit && owned->diagnosticClick) {
-            const auto displayEnded = std::chrono::steady_clock::now();
-            const auto displayMs = std::chrono::duration<double, std::milli>(
-                displayEnded - std::chrono::steady_clock::time_point(
-                    std::chrono::nanoseconds(displayStartedNs))).count();
-            const auto totalMs = owned->requestStartedNs != 0
-                ? static_cast<double>(static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        displayEnded.time_since_epoch()).count()) - owned->requestStartedNs) / 1000000.0
-                : 0.0;
-            const double otherMs = (std::max)(0.0,
-                totalMs - owned->seekMs - owned->decodeMs - owned->copyMs - displayMs);
-            wchar_t timing[512]{};
-            swprintf_s(timing, _countof(timing),
-                L"SEEK_CLICK serial=%llu decoder=%s target=%.3f shown=%.3f seek=%.2fms decode=%.2fms frames=%llu copy=%.2fms setframe=%.2fms other=%.2fms total=%.2fms",
-                static_cast<unsigned long long>(owned->serial),
-                owned->hardwareAccelerated ? L"D3D11VA" : L"software",
-                g_seekPreviewRequestedSeconds, owned->seconds, owned->seekMs,
-                owned->decodeMs, static_cast<unsigned long long>(owned->framesDecoded),
-                owned->copyMs, displayMs, otherMs, totalMs);
-            WriteDiagnostic(timing);
-        }
         g_playback.SetPositionSeconds(owned->seconds);
         const auto whole = static_cast<std::int64_t>(owned->seconds);
         const auto total = static_cast<std::int64_t>(g_durationSeconds);
@@ -814,7 +782,6 @@ namespace
 
         g_probeThread = std::thread([window, path]()
         {
-            WriteDiagnostic(L"Probe worker started");
             auto result = std::make_unique<ProbeResult>();
             try {
                 result->success = ProbeMp4File(
@@ -831,7 +798,7 @@ namespace
                 result->error = L"解析中に予期しない内部例外が発生しました。診断ログを確認してください。";
                 WriteDiagnostic(L"Probe worker caught unknown C++ exception");
             }
-            WriteDiagnostic(result->success ? L"Probe worker completed successfully" : L"Probe worker completed with error");
+            if (!result->success) WriteDiagnostic(L"Probe worker completed with error");
 
             {
                 std::lock_guard<std::mutex> lock(g_probeMutex);
@@ -844,12 +811,9 @@ namespace
 
     void HandleProbeCompleted(HWND window)
     {
-        WriteDiagnostic(L"UI: probe completion handler entered");
         if (g_probeThread.joinable()) {
-            WriteDiagnostic(L"UI: joining probe thread");
-            g_probeThread.join();
-            WriteDiagnostic(L"UI: probe thread joined");
-        }
+                g_probeThread.join();
+            }
 
         g_isLoading = false;
         DragAcceptFiles(window, TRUE);
@@ -865,18 +829,14 @@ namespace
 
         if (result->success)
         {
-            WriteDiagnostic(L"UI: probe success; preparing first-frame rendering");
-            std::wstring renderError;
-            WriteDiagnostic(L"UI: calling VideoRenderer::SetFrame");
-            if (!g_videoRenderer.SetFrame(result->firstFrame, renderError)) {
-                WriteDiagnostic(L"UI: SetFrame returned false");
+                std::wstring renderError;
+                if (!g_videoRenderer.SetFrame(result->firstFrame, renderError)) {
                 SetStatusMessage( renderError.c_str());
                 g_videoLoaded = false;
                 UpdateBoundaryUi();
                 return;
             }
-            WriteDiagnostic(L"UI: SetFrame returned true");
-            SetStatusMessage(L"");
+                SetStatusMessage(L"");
             g_durationSeconds = result->durationSeconds;
             g_videoLoaded = true;
             SendMessageW(g_seekBar, TBM_SETPOS, TRUE, 0);
@@ -1305,9 +1265,7 @@ namespace
             HandleDroppedFiles(window, reinterpret_cast<HDROP>(wParam));
             return 0;
         case kProbeCompletedMessage:
-            WriteDiagnostic(L"UI: received probe-completed message");
             HandleProbeCompleted(window);
-            WriteDiagnostic(L"UI: probe-completed handler returned");
             return 0;
         case kBoundarySearchCompletedMessage:
             HandleBoundarySearchCompleted(static_cast<std::uint64_t>(wParam));
@@ -1517,7 +1475,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         WriteDiagnostic(L"std::terminate called");
         TerminateProcess(GetCurrentProcess(), 3);
     });
-    WriteDiagnostic(L"Application started");
     av_log_set_level(AV_LOG_ERROR);
 
     WNDCLASSEXW windowClass{};
