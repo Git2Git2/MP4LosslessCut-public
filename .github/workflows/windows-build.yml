@@ -38,7 +38,17 @@ jobs:
             $changed = ('${{ inputs.refresh_ffmpeg_source }}' -eq 'true')
           } else {
             $before = '${{ github.event.before }}'
-            if ([string]::IsNullOrWhiteSpace($before) -or $before -match '^0+
+            if ([string]::IsNullOrWhiteSpace($before) -or $before -match '^0+$') {
+              $changed = $true
+            } else {
+              git diff --quiet $before $env:GITHUB_SHA -- CMakeLists.txt vcpkg.json vcpkg-configuration.json triplets .github/workflows/windows-build.yml
+              $changed = ($LASTEXITCODE -eq 1)
+              if ($LASTEXITCODE -gt 1) { throw 'Could not determine whether FFmpeg build inputs changed.' }
+            }
+          }
+          "changed=$($changed.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Regenerate FFmpeg source package: $changed"
+
       - name: Set up vcpkg
         uses: lukka/run-vcpkg@v11
         with:
@@ -248,8 +258,6 @@ jobs:
 
           $appZipPath = "dist/MP4LosslessCut-windows-x64.zip"
           $temporaryAppZip = Join-Path $env:RUNNER_TEMP "MP4LosslessCut-windows-x64.zip"
-
-          # Keep the frequently downloaded application package small.
           $appFiles = @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt") + @(Get-ChildItem -LiteralPath "dist" -Filter *.dll -File | ForEach-Object { $_.Name })
           Compress-Archive -Path ($appFiles | ForEach-Object { Join-Path "dist" $_ }) -DestinationPath $temporaryAppZip -Force
           Copy-Item -LiteralPath $temporaryAppZip -Destination $appZipPath -Force
@@ -261,11 +269,9 @@ jobs:
           New-Item -ItemType Directory -Path $appTestRoot | Out-Null
           Expand-Archive -LiteralPath $appZipPath -DestinationPath $appTestRoot
 
-          $requiredAppFiles = @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt")
-          foreach ($relativePath in $requiredAppFiles) {
+          foreach ($relativePath in @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt")) {
             if (-not (Test-Path -LiteralPath (Join-Path $appTestRoot $relativePath) -PathType Leaf)) { throw "Required application package file is missing: $relativePath" }
           }
-
           $dlls = @(Get-ChildItem -LiteralPath $appTestRoot -Filter *.dll -File)
           if ($dlls.Count -lt 4) { throw "The application ZIP does not contain all expected FFmpeg runtime DLLs." }
           $buildInfo = Get-Content -LiteralPath (Join-Path $appTestRoot "build-info.txt") -Raw
@@ -540,6 +546,7 @@ jobs:
           retention-days: 1
 
       - name: Upload FFmpeg corresponding-source artifact
+        if: steps.ffmpeg_source.outputs.changed == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: MP4LosslessCut-ffmpeg-source
