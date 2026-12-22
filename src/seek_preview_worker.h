@@ -35,8 +35,8 @@ private:
     std::thread worker_;
     std::atomic_bool stopping_{ false };
     std::atomic_bool cancelActive_{ false };
-    std::atomic_bool requestActive_{ false };
-    std::atomic<double> activeTargetSeconds_{ 0.0 };
+    bool requestActive_ = false;
+    double activeTargetSeconds_ = 0.0;
     std::atomic<std::uint64_t> latestSerial_{ 0 };
     std::mutex mutex_;
     std::condition_variable condition_;
