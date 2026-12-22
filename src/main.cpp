@@ -106,7 +106,6 @@ namespace
     bool g_seekCommitHandled = false;
     SeekPreviewWorker g_seekPreviewWorker;
     bool g_seekPreviewActive = false;
-    bool g_seekPreviewWasStarted = false;
     bool g_seekPreviewPendingCommit = false;
     bool g_seekResumePlayback = false;
     bool g_seekWasPaused = false;
@@ -772,7 +771,6 @@ namespace
         if (g_seekPreviewActive)
             g_seekPreviewWorker.Stop();
         g_seekPreviewActive = false;
-        g_seekPreviewWasStarted = false;
         g_seekPreviewPendingCommit = false;
         MSG stale{};
         while (PeekMessageW(&stale, window, kSeekPreviewFrameMessage,
@@ -803,7 +801,6 @@ namespace
             return;
         }
         g_seekPreviewActive = true;
-        g_seekPreviewWasStarted = true;
         g_seekPreviewSerial = 0;
         g_seekPreviewDisplayedSerial = 0;
         SetTimer(window, kSeekPreviewTimerId, 80, nullptr);
