@@ -40,7 +40,6 @@ struct VideoFrameView
 bool ProbeMp4File(
     const std::wstring& path,
     const std::atomic_bool& cancelled,
-    std::wstring& summary,
     std::wstring& error,
     VideoFrame& firstFrame,
     double& durationSeconds);
