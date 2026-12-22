@@ -320,6 +320,7 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     bool videoEndClosed = false;
     bool audioPassedEnd = audioIndex < 0;
     bool reachedEof = false;
+    std::uint32_t consecutiveAtOrAfterB = 0;
     std::uint64_t videoPackets = 0, audioPackets = 0;
 
     while (!cancelled.load()) {
@@ -356,20 +357,24 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
 
             const bool atOrAfterB =
                 av_compare_ts(packet.packet->pts, in->time_base, end.pts, end.timeBase) >= 0;
-            bool safeIdrAtOrAfterB = false;
             if (atOrAfterB) {
-                packet.packet->flags |= AV_PKT_FLAG_DISCARD;
-                if (packet.packet->flags & AV_PKT_FLAG_KEY) {
-                    const auto check = InspectMp4VideoPacket(in->codecpar, packet.packet);
-                    safeIdrAtOrAfterB =
-                        check.valid && check.singleAccessUnit && check.approvedIdr;
+                if (consecutiveAtOrAfterB == 32) {
+                    if (!foundBFrame)
+                        result.error = L"B地点と一致する映像フレームを依存関係の範囲内で確認できません。安全のため保存を中止しました。";
+                    else
+                        videoEndClosed = true;
+                    av_packet_unref(packet.packet);
+                    if (!result.error.empty()) break;
+                    continue;
                 }
+                ++consecutiveAtOrAfterB;
+                packet.packet->flags |= AV_PKT_FLAG_DISCARD;
+            } else {
+                consecutiveAtOrAfterB = 0;
             }
 
             if (!WritePacket(output.context, packet.packet, in, out, startUs, lastDts[slot], result.error)) break;
             ++videoPackets;
-            if (atOrAfterB && safeIdrAtOrAfterB)
-                videoEndClosed = true;
         } else {
             if (audioPassedEnd) { av_packet_unref(packet.packet); continue; }
             if (packet.packet->pts == AV_NOPTS_VALUE || packet.packet->duration <= 0 ||
