@@ -73,24 +73,6 @@ namespace
             id == AV_CODEC_ID_EAC3;
     }
 
-    std::wstring FormatDuration(int64_t duration)
-    {
-        if (duration == AV_NOPTS_VALUE || duration < 0)
-            return L"時間不明";
-
-        const int64_t totalSeconds = duration / AV_TIME_BASE;
-        const int64_t hours = totalSeconds / 3600;
-        const int64_t minutes = (totalSeconds / 60) % 60;
-        const int64_t seconds = totalSeconds % 60;
-
-        wchar_t buffer[64]{};
-        swprintf_s(buffer, _countof(buffer), L"%02lld:%02lld:%02lld",
-            static_cast<long long>(hours),
-            static_cast<long long>(minutes),
-            static_cast<long long>(seconds));
-        return buffer;
-    }
-
     struct FormatOwner
     {
         AVFormatContext* context = nullptr;
@@ -321,7 +303,6 @@ namespace
 bool ProbeMp4File(
     const std::wstring& path,
     const std::atomic_bool& cancelled,
-    std::wstring& summary,
     std::wstring& error,
     VideoFrame& firstFrame,
     double& durationSeconds)
@@ -454,29 +435,5 @@ bool ProbeMp4File(
         }
     }
 
-    int64_t duration = owner.context->duration;
-    if (duration == AV_NOPTS_VALUE && videoStream->duration != AV_NOPTS_VALUE)
-    {
-        duration = av_rescale_q(
-            videoStream->duration, videoStream->time_base, AV_TIME_BASE_Q);
-    }
-
-    summary = L"読み込み成功: " +
-        WidenAscii(avcodec_get_name(video->codec_id)) + L" " +
-        std::to_wstring(video->width) + L"x" +
-        std::to_wstring(video->height) + L" / ";
-
-    if (audioStream)
-        summary += WidenAscii(avcodec_get_name(audioStream->codecpar->codec_id));
-    else
-        summary += L"音声なし";
-
-    std::wstring pixelFormat;
-    if (!DecodeFirstVideoFrame(
-            owner.context, videoStream, cancelled, pixelFormat, error, firstFrame))
-        return false;
-
-    summary += L" / " + FormatDuration(duration);
-    summary += L"\\r\\n映像デコード確認済み（" + pixelFormat + L"）";
     return true;
 }
