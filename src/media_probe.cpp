@@ -57,7 +57,7 @@ namespace
             return false;
 
         converted.pop_back();
-        result = std::move(converted);
+        result.swap(converted);
         return true;
     }
 
