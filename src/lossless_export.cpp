@@ -12,11 +12,15 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
+#include <libavutil/frame.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/opt.h>
 }
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -143,6 +147,351 @@ bool WritePacket(AVFormatContext* output, AVPacket* packet, AVStream* in,
     const int r = av_interleaved_write_frame(output, packet);
     if (r < 0) { error = L"MP4へのパケット書き込みに失敗しました: " + AvError(r); return false; }
     return true;
+}
+bool DecodeVideoBoundary(AVFormatContext* format, AVStream* stream,
+    std::int64_t presentationStart, std::int64_t presentationEnd,
+    bool verifyStart, const std::atomic_bool& cancelled, std::wstring& error) {
+    const AVCodec* codec = avcodec_find_decoder(stream->codecpar->codec_id);
+    if (!codec) {
+        error = L"保存後検証で映像デコーダーを取得できません。";
+        return false;
+    }
+    AVCodecContext* decoder = avcodec_alloc_context3(codec);
+    if (!decoder) {
+        error = L"保存後検証用の映像デコーダーを確保できません。";
+        return false;
+    }
+    struct DecoderCleanup {
+        AVCodecContext* value;
+        ~DecoderCleanup() { avcodec_free_context(&value); }
+    } decoderCleanup{ decoder };
+
+    int code = avcodec_parameters_to_context(decoder, stream->codecpar);
+    if (code < 0) {
+        error = L"保存後検証用の映像情報を設定できません: " + AvError(code);
+        return false;
+    }
+    decoder->pkt_timebase = stream->time_base;
+    decoder->thread_count = 1;
+    code = avcodec_open2(decoder, codec, nullptr);
+    if (code < 0) {
+        error = L"保存後検証用の映像デコーダーを初期化できません: " + AvError(code);
+        return false;
+    }
+
+    const std::int64_t seekTarget = verifyStart
+        ? presentationStart : (presentationEnd > 0 ? presentationEnd - 1 : presentationEnd);
+    code = av_seek_frame(format, stream->index, seekTarget, AVSEEK_FLAG_BACKWARD);
+    if (code < 0) {
+        error = L"保存後検証で映像境界へ移動できません: " + AvError(code);
+        return false;
+    }
+    avcodec_flush_buffers(decoder);
+
+    AVPacket* packet = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    if (!packet || !frame) {
+        av_packet_free(&packet);
+        av_frame_free(&frame);
+        error = L"保存後検証用の映像バッファを確保できません。";
+        return false;
+    }
+
+    bool sawVisibleFrame = false;
+    std::int64_t firstVisibleFramePts = AV_NOPTS_VALUE;
+    std::int64_t lastVisibleFramePts = AV_NOPTS_VALUE;
+    bool checkedStartPacket = false;
+    std::int64_t previousDts = AV_NOPTS_VALUE;
+    std::uint32_t videoPacketCount = 0;
+    const std::uint32_t packetLimit = verifyStart ? 64u : 4096u;
+
+    const auto receiveFrames = [&]() -> bool {
+        for (;;) {
+            const int receiveResult = avcodec_receive_frame(decoder, frame);
+            if (receiveResult == AVERROR(EAGAIN) || receiveResult == AVERROR_EOF)
+                return true;
+            if (receiveResult < 0) {
+                error = L"保存後検証で映像フレームをデコードできません: " + AvError(receiveResult);
+                return false;
+            }
+            std::int64_t timestamp = frame->best_effort_timestamp;
+            if (timestamp == AV_NOPTS_VALUE) timestamp = frame->pts;
+            if (timestamp != AV_NOPTS_VALUE &&
+                timestamp >= presentationStart && timestamp < presentationEnd) {
+                sawVisibleFrame = true;
+                if (firstVisibleFramePts == AV_NOPTS_VALUE || timestamp < firstVisibleFramePts)
+                    firstVisibleFramePts = timestamp;
+                if (lastVisibleFramePts == AV_NOPTS_VALUE || timestamp > lastVisibleFramePts)
+                    lastVisibleFramePts = timestamp;
+            }
+            av_frame_unref(frame);
+        }
+    };
+
+    bool reachedEof = false;
+    while (!cancelled.load()) {
+        code = av_read_frame(format, packet);
+        if (code == AVERROR_EOF) {
+            reachedEof = true;
+            break;
+        }
+        if (code < 0) {
+            error = L"保存後検証で映像パケットを読み込めません: " + AvError(code);
+            break;
+        }
+        if (packet->stream_index != stream->index) {
+            av_packet_unref(packet);
+            continue;
+        }
+        ++videoPacketCount;
+        if (packet->size <= 0 || packet->pts == AV_NOPTS_VALUE ||
+            packet->dts == AV_NOPTS_VALUE || packet->duration <= 0) {
+            error = L"保存後検証で映像パケットの圧縮データまたは時刻を確認できません。";
+            av_packet_unref(packet);
+            break;
+        }
+        if (previousDts != AV_NOPTS_VALUE && packet->dts < previousDts) {
+            error = L"保存後検証で映像DTSの単調増加を確認できません。";
+            av_packet_unref(packet);
+            break;
+        }
+        previousDts = packet->dts;
+
+        if (verifyStart && !checkedStartPacket && (packet->flags & AV_PKT_FLAG_KEY)) {
+            checkedStartPacket = true;
+            const auto inspection = InspectMp4VideoPacket(stream->codecpar, packet);
+            if (!inspection.valid || !inspection.singleAccessUnit || !inspection.approvedIdr) {
+                error = L"保存後検証で先頭の安全なIDR圧縮データを確認できません。";
+                av_packet_unref(packet);
+                break;
+            }
+        }
+
+        int sendResult = avcodec_send_packet(decoder, packet);
+        if (sendResult == AVERROR(EAGAIN)) {
+            if (!receiveFrames()) {
+                av_packet_unref(packet);
+                break;
+            }
+            sendResult = avcodec_send_packet(decoder, packet);
+        }
+        av_packet_unref(packet);
+        if (sendResult < 0) {
+            error = L"保存後検証で映像パケットをデコーダーへ渡せません: " + AvError(sendResult);
+            break;
+        }
+        if (!receiveFrames()) break;
+
+        if (verifyStart && sawVisibleFrame) break;
+        if (videoPacketCount >= packetLimit) {
+            error = verifyStart
+                ? L"保存後検証で先頭映像フレームのデコード範囲を確定できません。"
+                : L"保存後検証の末尾GOPが想定より長いため、安全のため検証を中止しました。";
+            break;
+        }
+    }
+
+    if (cancelled.load()) {
+        error = L"保存後検証はキャンセルされました。";
+    } else if (error.empty() && reachedEof) {
+        const int flushResult = avcodec_send_packet(decoder, nullptr);
+        if (flushResult < 0 && flushResult != AVERROR_EOF) {
+            error = L"保存後検証で映像デコーダーを終了できません: " + AvError(flushResult);
+        } else if (!receiveFrames()) {
+            // receiveFrames already supplies the diagnostic.
+        }
+    }
+
+    av_frame_free(&frame);
+    av_packet_free(&packet);
+    if (cancelled.load() || !error.empty()) return false;
+    if (!videoPacketCount || !sawVisibleFrame || (verifyStart && !checkedStartPacket)) {
+        error = verifyStart
+            ? L"保存後検証で先頭映像フレームを正常にデコードできません。"
+            : L"保存後検証でB地点直前の映像フレームを正常にデコードできません。";
+        return false;
+    }
+    if (!verifyStart && !reachedEof) {
+        error = L"保存後検証で映像末尾まで到達できません。";
+        return false;
+    }
+    if (verifyStart && firstVisibleFramePts != AV_NOPTS_VALUE) {
+        const std::int64_t initialGap = firstVisibleFramePts - presentationStart;
+        if (initialGap < 0 ||
+            av_rescale_q(initialGap, stream->time_base, AV_TIME_BASE_Q) > AV_TIME_BASE / 2) {
+            error = L"保存後検証でA地点直後の映像フレームを確認できません。";
+            return false;
+        }
+    }
+    if (!verifyStart && lastVisibleFramePts != AV_NOPTS_VALUE) {
+        const std::int64_t remaining = presentationEnd - lastVisibleFramePts;
+        if (remaining < 0 ||
+            av_rescale_q(remaining, stream->time_base, AV_TIME_BASE_Q) > AV_TIME_BASE / 2) {
+            error = L"保存後検証でB地点直前の映像フレームを確認できません。";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ValidateExportedMp4(const std::string& path,
+    const AVCodecParameters* sourceVideo, const AVCodecParameters* sourceAudio,
+    const AVStream* sourceVideoStream, const AVStream* sourceAudioStream,
+    std::uint32_t movieTimescale, std::uint64_t targetDuration,
+    const std::atomic_bool& cancelled, std::wstring& error) {
+    InterruptState interrupt{ &cancelled };
+    FormatOwner verified;
+    verified.context = avformat_alloc_context();
+    if (!verified.context) {
+        error = L"保存後検証用のMP4領域を確保できません。";
+        return false;
+    }
+    verified.context->interrupt_callback.callback = Interrupt;
+    verified.context->interrupt_callback.opaque = &interrupt;
+    int code = avformat_open_input(&verified.context, path.c_str(), nullptr, nullptr);
+    if (code < 0) {
+        if (cancelled.load()) error = L"保存後検証はキャンセルされました。";
+        else error = L"保存したMP4を再オープンできません: " + AvError(code);
+        return false;
+    }
+    code = avformat_find_stream_info(verified.context, nullptr);
+    if (code < 0) {
+        if (cancelled.load()) error = L"保存後検証はキャンセルされました。";
+        else error = L"保存したMP4のストリーム情報を再取得できません: " + AvError(code);
+        return false;
+    }
+    if (!verified.context->iformat || !verified.context->iformat->name ||
+        std::string(verified.context->iformat->name).find("mov") == std::string::npos) {
+        error = L"保存後検証でMP4コンテナを確認できません。";
+        return false;
+    }
+
+    int videoIndex = -1;
+    int audioIndex = -1;
+    for (unsigned int i = 0; i < verified.context->nb_streams; ++i) {
+        AVStream* stream = verified.context->streams[i];
+        if (!stream || !stream->codecpar) continue;
+        if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            if (videoIndex >= 0) {
+                error = L"保存後検証で複数の映像トラックが見つかりました。";
+                return false;
+            }
+            videoIndex = static_cast<int>(i);
+        } else if (stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            if (audioIndex >= 0) {
+                error = L"保存後検証で複数の音声トラックが見つかりました。";
+                return false;
+            }
+            audioIndex = static_cast<int>(i);
+        } else {
+            error = L"保存後検証で想定外の出力トラックが見つかりました。";
+            return false;
+        }
+    }
+    if (videoIndex < 0 || !sourceVideo ||
+        verified.context->streams[videoIndex]->codecpar->codec_id != sourceVideo->codec_id ||
+        verified.context->streams[videoIndex]->codecpar->width != sourceVideo->width ||
+        verified.context->streams[videoIndex]->codecpar->height != sourceVideo->height ||
+        (sourceVideo->profile != FF_PROFILE_UNKNOWN &&
+            verified.context->streams[videoIndex]->codecpar->profile != sourceVideo->profile)) {
+        error = L"保存後検証で映像コーデック情報が元ファイルと一致しません。";
+        return false;
+    }
+    if ((sourceAudio != nullptr) != (audioIndex >= 0)) {
+        error = L"保存後検証で音声トラックの有無が元ファイルと一致しません。";
+        return false;
+    }
+    if (audioIndex >= 0) {
+        const AVCodecParameters* actual = verified.context->streams[audioIndex]->codecpar;
+        if (!sourceAudio || actual->codec_id != sourceAudio->codec_id ||
+            actual->sample_rate != sourceAudio->sample_rate ||
+            (sourceAudio->ch_layout.nb_channels > 0 &&
+                av_channel_layout_compare(&actual->ch_layout, &sourceAudio->ch_layout) != 0)) {
+            error = L"保存後検証で音声コーデック情報が元ファイルと一致しません。";
+            return false;
+        }
+    }
+    if (verified.context->nb_streams != (sourceAudio ? 2u : 1u)) {
+        error = L"保存後検証で出力ストリーム数が想定と一致しません。";
+        return false;
+    }
+
+    const AVRational movieTimeBase{ 1, static_cast<int>(movieTimescale) };
+    const std::int64_t expectedDurationUs =
+        av_rescale_q(static_cast<std::int64_t>(targetDuration), movieTimeBase, AV_TIME_BASE_Q);
+    const std::int64_t durationToleranceUs =
+        std::max<std::int64_t>(1, av_rescale_q(1, movieTimeBase, AV_TIME_BASE_Q));
+    if (verified.context->duration == AV_NOPTS_VALUE ||
+        std::llabs(verified.context->duration - expectedDurationUs) > durationToleranceUs) {
+        error = L"保存後検証でMP4全体の再生時間がA/B区間と一致しません。";
+        return false;
+    }
+
+    AVStream* video = verified.context->streams[videoIndex];
+    if (video->time_base.num <= 0 || video->time_base.den <= 0 ||
+        video->start_time == AV_NOPTS_VALUE || video->duration <= 0) {
+        error = L"保存後検証で映像の時間情報を確認できません。";
+        return false;
+    }
+    const std::int64_t videoDuration = av_rescale_q(
+        static_cast<std::int64_t>(targetDuration), movieTimeBase, video->time_base);
+    if (videoDuration <= 0 ||
+        video->start_time > std::numeric_limits<std::int64_t>::max() - videoDuration) {
+        error = L"保存後検証で映像の再生区間が正しくありません。";
+        return false;
+    }
+    const std::int64_t videoEnd = video->start_time + videoDuration;
+
+    if (audioIndex >= 0) {
+        AVStream* audio = verified.context->streams[audioIndex];
+        if (audio->time_base.num <= 0 || audio->time_base.den <= 0 ||
+            audio->start_time == AV_NOPTS_VALUE || audio->duration <= 0 ||
+            !sourceAudioStream || !sourceVideoStream ||
+            sourceAudioStream->start_time == AV_NOPTS_VALUE ||
+            sourceVideoStream->start_time == AV_NOPTS_VALUE ||
+            sourceAudioStream->time_base.num <= 0 || sourceAudioStream->time_base.den <= 0 ||
+            sourceVideoStream->time_base.num <= 0 || sourceVideoStream->time_base.den <= 0) {
+            error = L"保存後検証で音声の時間情報を確認できません。";
+            return false;
+        }
+        const std::int64_t sourceDeltaUs =
+            av_rescale_q(sourceAudioStream->start_time, sourceAudioStream->time_base, AV_TIME_BASE_Q) -
+            av_rescale_q(sourceVideoStream->start_time, sourceVideoStream->time_base, AV_TIME_BASE_Q);
+        const std::int64_t outputDeltaUs =
+            av_rescale_q(audio->start_time, audio->time_base, AV_TIME_BASE_Q) -
+            av_rescale_q(video->start_time, video->time_base, AV_TIME_BASE_Q);
+        std::int64_t toleranceUs = 100000;
+        if (sourceAudio->sample_rate > 0 && sourceAudio->frame_size > 0)
+            toleranceUs = std::max<std::int64_t>(toleranceUs,
+                av_rescale(sourceAudio->frame_size, AV_TIME_BASE, sourceAudio->sample_rate));
+        if (sourceVideoStream->avg_frame_rate.num > 0 &&
+            sourceVideoStream->avg_frame_rate.den > 0)
+            toleranceUs = std::max<std::int64_t>(toleranceUs,
+                av_rescale_q(2, av_inv_q(sourceVideoStream->avg_frame_rate), AV_TIME_BASE_Q));
+        if (std::llabs(outputDeltaUs - sourceDeltaUs) > toleranceUs) {
+            error = L"保存後検証で音声と映像の開始同期が元ファイルから変化しています。";
+            return false;
+        }
+        const std::int64_t audioDurationUs =
+            av_rescale_q(audio->duration, audio->time_base, AV_TIME_BASE_Q);
+        if (audioDurationUs <= 0 || audioDurationUs > expectedDurationUs + toleranceUs) {
+            error = L"保存後検証で音声の再生時間が映像区間を超えています。";
+            return false;
+        }
+    }
+
+    if (cancelled.load()) {
+        error = L"保存後検証はキャンセルされました。";
+        return false;
+    }
+    if (!DecodeVideoBoundary(verified.context, video, video->start_time,
+        videoEnd, true, cancelled, error))
+        return false;
+    if (!DecodeVideoBoundary(verified.context, video, video->start_time,
+        videoEnd, false, cancelled, error))
+        return false;
+    return true;
+}
 }
 }
 
@@ -441,12 +790,28 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         if (closeResult < 0 && result.error.empty())
             result.error = L"一時MP4を正常に閉じられません: " + AvError(closeResult);
     }
+    if (output.context) {
+        avformat_free_context(output.context);
+        output.context = nullptr;
+    }
     if (!result.cancelled && result.error.empty()) {
         std::wstring patchError;
         if (!PatchMp4PresentationDuration(tempPath,
             static_cast<std::uint32_t>(movieTimescale),
             static_cast<std::uint64_t>(targetDuration), patchError)) {
             result.error = L"MP4の再生終了位置を確定できません: " + patchError;
+        }
+    }
+    if (!result.cancelled && result.error.empty()) {
+        std::wstring validationError;
+        if (!ValidateExportedMp4(tempUtf8, inVideo->codecpar,
+            audioIndex >= 0 ? input.context->streams[audioIndex]->codecpar : nullptr,
+            inVideo, audioIndex >= 0 ? input.context->streams[audioIndex] : nullptr,
+            static_cast<std::uint32_t>(movieTimescale),
+            static_cast<std::uint64_t>(targetDuration), cancelled, validationError)) {
+            if (cancelled.load()) result.cancelled = true;
+            else result.error = validationError.empty()
+                ? L"保存後検証に失敗しました。" : validationError;
         }
     }
 
