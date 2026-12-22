@@ -161,8 +161,7 @@ namespace
         const std::uint64_t fieldSize = wide ? 8u : 4u;
         if (offset > box.End() || fieldSize > box.End() - offset)
             return false;
-        std::array<std::uint8_t, 8> bytes{};
-        return ReadAt(file, offset, bytes.data(), static_cast<DWORD>(fieldSize));
+        return true;
     }
 
     bool ReadMovieTimescale(HANDLE file, const Box& movieHeader,
@@ -184,12 +183,11 @@ namespace
             durationOffset > movieHeader.End() ||
             durationSize > movieHeader.End() - durationOffset)
             return false;
-        std::array<std::uint8_t, 8> bytes{};
+        std::array<std::uint8_t, 4> bytes{};
         if (!ReadAt(file, timescaleOffset, bytes.data(), 4))
             return false;
         timescale = ReadU32(bytes.data());
-        return timescale > 0 &&
-            ReadAt(file, durationOffset, bytes.data(), static_cast<DWORD>(durationSize));
+        return timescale > 0;
     }
 
     bool ReadHandlerType(HANDLE file, const Box& media, std::array<char, 4>& type)
