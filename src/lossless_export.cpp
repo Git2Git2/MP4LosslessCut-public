@@ -88,7 +88,7 @@ bool ToUtf8(const std::wstring& value, std::string& output) {
     if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.c_str(), -1,
         converted.data(), n, nullptr, nullptr) != n) return false;
     converted.pop_back();
-    output = std::move(converted);
+    output.swap(converted);
     return true;
 }
 std::wstring AvError(int code) {
