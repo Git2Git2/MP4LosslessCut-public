@@ -106,48 +106,6 @@ bool SupportedVideo(AVCodecID id) {
 bool SupportedAudio(AVCodecID id) {
     return id == AV_CODEC_ID_AAC || id == AV_CODEC_ID_AC3 || id == AV_CODEC_ID_EAC3;
 }
-bool GetVideoReorderDepth(const AVCodecParameters* parameters,
-    std::uint32_t& depth, std::wstring& error) {
-    depth = 0;
-    if (!parameters || !SupportedVideo(parameters->codec_id) || parameters->video_delay < 0) {
-        error = L"映像の並べ替え情報を確認できません。";
-        return false;
-    }
-    const AVCodec* decoder = avcodec_find_decoder(parameters->codec_id);
-    if (!decoder) {
-        error = L"映像の並べ替え情報を解析するデコーダーがありません。";
-        return false;
-    }
-    AVCodecContext* context = avcodec_alloc_context3(decoder);
-    if (!context) {
-        error = L"映像の並べ替え情報を解析する領域を確保できません。";
-        return false;
-    }
-    int code = avcodec_parameters_to_context(context, parameters);
-    if (code >= 0) {
-        context->thread_count = 1;
-        context->thread_type = 0;
-        code = avcodec_open2(context, decoder, nullptr);
-    }
-    if (code < 0) {
-        avcodec_free_context(&context);
-        error = L"映像の並べ替え深度を解析できません: " + AvError(code);
-        return false;
-    }
-    const int decoderDepth = context->has_b_frames;
-    avcodec_free_context(&context);
-    if (decoderDepth < 0) {
-        error = L"映像デコーダーが不正な並べ替え深度を返しました。";
-        return false;
-    }
-    const int reorderDepth = decoderDepth > 0 ? decoderDepth : parameters->video_delay;
-    if (reorderDepth > 32) {
-        error = L"映像の並べ替え深度が対応上限を超えています。安全のため保存を中止しました。";
-        return false;
-    }
-    depth = static_cast<std::uint32_t>(reorderDepth);
-    return true;
-}
 bool SamePath(const std::wstring& a, const std::wstring& b) {
     std::vector<wchar_t> x(32768), y(32768);
     const DWORD nx = GetFullPathNameW(a.c_str(), static_cast<DWORD>(x.size()), x.data(), nullptr);
@@ -356,11 +314,13 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     code = av_seek_frame(input.context, videoIndex, start.pts, AVSEEK_FLAG_BACKWARD);
     if (code < 0) { discard(); result.error = L"A地点へ移動できません: " + AvError(code); return result; }
     const std::int64_t startUs = av_rescale_q(start.pts, start.timeBase, AV_TIME_BASE_Q);
-    std::uint32_t videoReorderDepth = 0;
-    if (!GetVideoReorderDepth(inVideo->codecpar, videoReorderDepth, result.error)) {
+    if (inVideo->codecpar->video_delay < 0 || inVideo->codecpar->video_delay > 32) {
         discard();
+        result.error = L"映像の並べ替え深度が対応範囲外です。安全のため保存を中止しました。";
         return result;
     }
+    const std::uint32_t videoReorderDepth =
+        static_cast<std::uint32_t>(inVideo->codecpar->video_delay);
     std::int64_t lastDts[2] = { AV_NOPTS_VALUE, AV_NOPTS_VALUE };
     bool started = false;
     bool foundBFrame = false;
@@ -410,10 +370,11 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
                 if (atOrAfterB)
                     packet.packet->flags |= AV_PKT_FLAG_DISCARD;
                 if (videoReorderDepth == 0) {
-                    if (!foundBFrame)
+                    if (!foundBFrame) {
                         result.error = L"B地点と一致する映像フレームが見つかりません。B地点は変更せず保存を中止しました。";
-                    else
-                        videoEndClosed = true;
+                        break;
+                    }
+                    videoEndClosed = true;
                 }
             } else if (bBoundarySeen) {
                 if (packetsAfterB >= videoReorderDepth) {
