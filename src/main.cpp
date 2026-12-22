@@ -262,7 +262,7 @@ namespace
             return;
 
         seconds = (std::clamp)(seconds, 0.0, g_durationSeconds);
-        SendMessageW(g_seekBar, TBM_SETPOS, TRUE,
+        SendMessageW(g_seekBar, TBM_SETPOS, FALSE,
             static_cast<LPARAM>(std::llround(
                 seconds / g_durationSeconds * kSeekRange)));
         // The custom-painted playhead spans more than the native thumb's
