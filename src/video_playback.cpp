@@ -15,6 +15,7 @@ extern "C" {
 #include <chrono>
 #include <cstdint>
 #include <vector>
+#include <utility>
 
 namespace
 {
@@ -48,7 +49,7 @@ bool VideoPlayback::Start(const std::wstring& path, HWND notifyWindow, UINT fram
     PlaybackStartGate* startGate, std::wstring& error)
 {
     Stop();
-    const std::string utf8 = ToUtf8Path(path);
+    std::string utf8 = ToUtf8Path(path);
     if (utf8.empty()) {
         error = L"動画ファイルのパスを変換できません。";
         return false;
@@ -66,7 +67,7 @@ bool VideoPlayback::Start(const std::wstring& path, HWND notifyWindow, UINT fram
         paused_ = false;
         waitingForFrame_ = false;
     }
-    worker_ = std::thread(&VideoPlayback::Run, this, path, startSeconds);
+    worker_ = std::thread(&VideoPlayback::Run, this, std::move(utf8), startSeconds);
     return true;
 }
 
@@ -106,7 +107,7 @@ const VideoFrameView* VideoPlayback::PendingFrameView()
     return waitingForFrame_ ? &currentFrameView_ : nullptr;
 }
 
-void VideoPlayback::Run(std::wstring path, double startSeconds)
+void VideoPlayback::Run(std::string utf8Path, double startSeconds)
 {
     struct StartupStatus
     {
@@ -126,10 +127,9 @@ void VideoPlayback::Run(std::wstring path, double startSeconds)
         }
     } startup{ startGate_ };
 
-    const std::string utf8 = ToUtf8Path(path);
     AVFormatContext* format = avformat_alloc_context();
     if (!format) return;
-    int result = avformat_open_input(&format, utf8.c_str(), nullptr, nullptr);
+    int result = avformat_open_input(&format, utf8Path.c_str(), nullptr, nullptr);
     if (result < 0) { avformat_free_context(format); return; }
     if (avformat_find_stream_info(format, nullptr) < 0) {
         avformat_close_input(&format); return;

@@ -29,7 +29,7 @@ public:
     void SetPositionSeconds(double seconds) { positionSeconds_.store(seconds); }
 
 private:
-    void Run(std::wstring path, double startSeconds);
+    void Run(std::string utf8Path, double startSeconds);
     std::thread worker_;
     HWND notifyWindow_ = nullptr;
     UINT frameMessage_ = 0;
