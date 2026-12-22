@@ -16,7 +16,6 @@ extern "C"
 #include <cstring>
 #include <cwchar>
 #include <string>
-#include <vector>
 
 namespace
 {
@@ -51,13 +50,14 @@ namespace
         if (required <= 1)
             return false;
 
-        std::vector<char> buffer(static_cast<size_t>(required));
+        std::string converted(static_cast<size_t>(required), '\0');
         if (WideCharToMultiByte(
                 CP_UTF8, WC_ERR_INVALID_CHARS, value.c_str(), -1,
-                buffer.data(), required, nullptr, nullptr) != required)
+                converted.data(), required, nullptr, nullptr) != required)
             return false;
 
-        result.assign(buffer.data());
+        converted.pop_back();
+        result = std::move(converted);
         return true;
     }
 
