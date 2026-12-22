@@ -435,5 +435,10 @@ bool ProbeMp4File(
         }
     }
 
+    std::wstring pixelFormat;
+    if (!DecodeFirstVideoFrame(
+            owner.context, videoStream, cancelled, pixelFormat, error, firstFrame))
+        return false;
+
     return true;
 }
