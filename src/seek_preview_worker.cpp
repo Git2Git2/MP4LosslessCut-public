@@ -156,11 +156,11 @@ bool SeekPreviewWorker::Start(const std::wstring& path, HWND notifyWindow,
     stopping_.store(false);
     latestSerial_.store(0);
     cancelActive_.store(false);
-    requestActive_.store(false);
-    activeTargetSeconds_.store(0.0);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         pending_ = false;
+        requestActive_ = false;
+        activeTargetSeconds_ = 0.0;
     }
     try {
         worker_ = std::thread(&SeekPreviewWorker::Run, this, path);
@@ -180,14 +180,14 @@ void SeekPreviewWorker::Request(double seconds, std::uint64_t serial, bool inter
         requestedSeconds_ = target;
         requestedSerial_ = serial;
         pending_ = true;
+        latestSerial_.store(serial);
+        // A forward drag should not interrupt the current GOP decode. It can
+        // finish at the current cursor and continue from there for the newest
+        // request. A backward drag invalidates that cursor and requests a seek.
+        if (requestActive_ &&
+            (interruptActive || target < activeTargetSeconds_))
+            cancelActive_.store(true);
     }
-    latestSerial_.store(serial);
-    // A forward drag should not interrupt the current GOP decode. It can
-    // finish at the current cursor and continue from there for the newest
-    // request. A backward drag invalidates that cursor and requests a seek.
-    if (requestActive_.load() &&
-        (interruptActive || target < activeTargetSeconds_.load()))
-        cancelActive_.store(true);
     condition_.notify_one();
 }
 
@@ -198,6 +198,7 @@ void SeekPreviewWorker::Stop()
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lock(mutex_);
     pending_ = false;
+    requestActive_ = false;
     notifyWindow_ = nullptr;
     message_ = 0;
 }
@@ -292,6 +293,11 @@ void SeekPreviewWorker::Run(std::wstring path)
     bool decoderPositionValid = false;
     std::int64_t cursorUs = 0;
 
+    const auto finishRequest = [this]() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        requestActive_ = false;
+    };
+
     while (!stopping_.load()) {
         double targetSeconds = 0.0;
         std::uint64_t serial = 0;
@@ -302,16 +308,16 @@ void SeekPreviewWorker::Run(std::wstring path)
             targetSeconds = requestedSeconds_;
             serial = requestedSerial_;
             pending_ = false;
+            activeTargetSeconds_ = targetSeconds;
+            requestActive_ = true;
+            cancelActive_.store(false);
         }
-        activeTargetSeconds_.store(targetSeconds);
-        requestActive_.store(true);
-        cancelActive_.store(false);
 
         const long double targetWide =
             static_cast<long double>(targetSeconds) * AV_TIME_BASE;
         if (targetWide < 0.0L ||
             targetWide > static_cast<long double>(std::numeric_limits<std::int64_t>::max())) {
-            requestActive_.store(false);
+            finishRequest();
             continue;
         }
         const std::int64_t targetUs = static_cast<std::int64_t>(targetWide);
@@ -329,7 +335,7 @@ void SeekPreviewWorker::Run(std::wstring path)
             const int seekResult = av_seek_frame(format.value, videoIndex, targetTimestamp,
                 AVSEEK_FLAG_BACKWARD);
             if (seekResult < 0) {
-                requestActive_.store(false);
+                finishRequest();
                 av_packet_unref(packet);
                 decoderPositionValid = false;
                 continue;
@@ -358,7 +364,7 @@ void SeekPreviewWorker::Run(std::wstring path)
                         delete raw;
                 }
             }
-            requestActive_.store(false);
+            finishRequest();
             continue;
         }
         bool found = false;
@@ -595,7 +601,7 @@ void SeekPreviewWorker::Run(std::wstring path)
         }
         if (cancelActive_.load() || readFailed)
             decoderPositionValid = false;
-        requestActive_.store(false);
+        finishRequest();
     }
 
     av_packet_free(&packet);
