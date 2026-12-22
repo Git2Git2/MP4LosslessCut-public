@@ -66,7 +66,7 @@ namespace
             static_cast<int>(value.size()), converted.data(), required,
             nullptr, nullptr) != required)
             return false;
-        output = std::move(converted);
+        output.swap(converted);
         return true;
     }
 
