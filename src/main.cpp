@@ -255,6 +255,33 @@ namespace
         return g_playback.PositionSeconds();
     }
 
+    void UpdateTimeLabel(double seconds)
+    {
+        if (g_durationSeconds <= 0.0)
+            return;
+
+        const auto whole = static_cast<std::int64_t>((std::clamp)(
+            seconds, 0.0, g_durationSeconds));
+        const auto total = static_cast<std::int64_t>(g_durationSeconds);
+        static std::int64_t lastDisplayedWhole = -1;
+        static std::int64_t lastDisplayedTotal = -1;
+        if (whole == lastDisplayedWhole && total == lastDisplayedTotal)
+            return;
+
+        wchar_t timeText[96]{};
+        swprintf_s(timeText, _countof(timeText),
+            L"%02lld:%02lld:%02lld / %02lld:%02lld:%02lld",
+            static_cast<long long>(whole / 3600),
+            static_cast<long long>((whole / 60) % 60),
+            static_cast<long long>(whole % 60),
+            static_cast<long long>(total / 3600),
+            static_cast<long long>((total / 60) % 60),
+            static_cast<long long>(total % 60));
+        SetWindowTextW(g_timeLabel, timeText);
+        lastDisplayedWhole = whole;
+        lastDisplayedTotal = total;
+    }
+
     void UpdateTimelineUi(double seconds)
     {
         if (g_durationSeconds <= 0.0)
@@ -267,27 +294,8 @@ namespace
         // The custom-painted playhead spans more than the native thumb's
         // invalidation rectangle, so repaint the full timeline.
         InvalidateRect(g_seekBar, nullptr, FALSE);
-
-        const auto whole = static_cast<std::int64_t>(seconds);
-        const auto total = static_cast<std::int64_t>(g_durationSeconds);
-        static std::int64_t lastDisplayedWhole = -1;
-        static std::int64_t lastDisplayedTotal = -1;
-        if (whole != lastDisplayedWhole || total != lastDisplayedTotal) {
-            wchar_t timeText[96]{};
-            swprintf_s(timeText, _countof(timeText),
-                L"%02lld:%02lld:%02lld / %02lld:%02lld:%02lld",
-                static_cast<long long>(whole / 3600),
-                static_cast<long long>((whole / 60) % 60),
-                static_cast<long long>(whole % 60),
-                static_cast<long long>(total / 3600),
-                static_cast<long long>((total / 60) % 60),
-                static_cast<long long>(total % 60));
-            SetWindowTextW(g_timeLabel, timeText);
-            lastDisplayedWhole = whole;
-            lastDisplayedTotal = total;
-        }
+        UpdateTimeLabel(seconds);
     }
-
     std::wstring FormatBoundaryTime(const BoundaryPoint& point)
     {
         if (!point.valid)
@@ -854,18 +862,7 @@ namespace
             g_displayedFramePoint.timeBase = AVRational{ owned->frame.timeBaseNum, owned->frame.timeBaseDen };
             g_displayedFramePoint.seconds = owned->frame.seconds;
         }
-        const auto whole = static_cast<std::int64_t>(owned->seconds);
-        const auto total = static_cast<std::int64_t>(g_durationSeconds);
-        wchar_t timeText[96]{};
-        swprintf_s(timeText, _countof(timeText),
-            L"%02lld:%02lld:%02lld / %02lld:%02lld:%02lld",
-            static_cast<long long>(whole / 3600),
-            static_cast<long long>((whole / 60) % 60),
-            static_cast<long long>(whole % 60),
-            static_cast<long long>(total / 3600),
-            static_cast<long long>((total / 60) % 60),
-            static_cast<long long>(total % 60));
-        SetWindowTextW(g_timeLabel, timeText);
+        UpdateTimeLabel(owned->seconds);
 
         if (!g_seekPreviewPendingCommit)
             return;
