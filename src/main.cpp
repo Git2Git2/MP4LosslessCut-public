@@ -82,8 +82,6 @@ namespace
 
     HWND g_videoWindow = nullptr;
     VideoRenderer g_videoRenderer;
-    HWND g_fileLabel = nullptr;
-    HWND g_outputLabel = nullptr;
     HWND g_statusLabel = nullptr;
     HWND g_saveButton = nullptr;
     HWND g_playButton = nullptr;
@@ -994,14 +992,10 @@ namespace
         }
         else
         {
-            const std::wstring fileName = FileNameOnly(g_sourcePath);
-            SetWindowTextW(g_fileLabel,
-                (L"読み込み失敗: " + fileName).c_str());
             SetStatusMessage( result->error.c_str());
             g_sourcePath.clear();
             g_outputPath.clear();
             g_videoLoaded = false;
-            SetWindowTextW(g_outputLabel, L"保存先: 未指定");
             UpdateBoundaryUi();
             EnableWindow(g_playButton, FALSE);
         }
@@ -1115,8 +1109,6 @@ namespace
         if (!HasMp4Extension(g_sourcePath))
         {
             g_sourcePath.clear();
-            SetWindowTextW(g_fileLabel, L"MP4 ファイルをここにドラッグ＆ドロップしてください。");
-            SetWindowTextW(g_outputLabel, L"保存先: 未指定");
             SetStatusMessage( L"");
             SetWindowTextW(window, L"無劣化 MP4 カット");
             UpdateBoundaryUi();
@@ -1125,9 +1117,6 @@ namespace
             return;
         }
 
-        SetWindowTextW(g_fileLabel,
-            (L"読み込んだファイル: " + FileNameOnly(g_sourcePath)).c_str());
-        SetWindowTextW(g_outputLabel, L"保存先: 未指定");
         if (!CaptureLosslessSourceIdentity(g_sourcePath, g_sourceIdentity)) {
             g_sourcePath.clear();
             SetStatusMessage(L"元ファイルの識別情報を取得できません。");
@@ -1332,13 +1321,6 @@ namespace
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                 24, 24, 700, 350, window, nullptr, instance, nullptr);
 
-            g_fileLabel = CreateWindowExW(0, L"STATIC",
-                L"MP4 ファイルをここにドラッグ＆ドロップしてください。",
-                WS_CHILD | SS_LEFT, 24, 70, 700, 54, window, nullptr, instance, nullptr);
-            ShowWindow(g_fileLabel, SW_HIDE);
-            g_outputLabel = CreateWindowExW(0, L"STATIC", L"",
-                WS_CHILD | SS_LEFT, 24, 140, 700, 54, window, nullptr, instance, nullptr);
-            ShowWindow(g_outputLabel, SW_HIDE);
             g_statusLabel = CreateWindowExW(0, L"STATIC", L"",
                 WS_CHILD | SS_LEFT, 20, 622, 700, 24, window, nullptr, instance, nullptr);
             g_seekBar = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
