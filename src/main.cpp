@@ -1143,24 +1143,26 @@ namespace
     {
         RECT client{};
         GetClientRect(control, &client);
-        RECT channel{};
-        SendMessageW(control, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
-        if (channel.right <= channel.left) return;
-
+        RECT channel = client;
+        channel.left += 8;
+        channel.right -= 8;
         const int middle = (channel.top + channel.bottom) / 2;
         const int left = channel.left;
         const int right = channel.right;
+
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(DC_PEN));
+        const auto fill = [&](int x1, int y1, int x2, int y2, COLORREF color) {
+            RECT rect{ x1, y1, x2, y2 };
+            SetDCBrushColor(dc, color);
+            FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        };
         const auto xAt = [&](double seconds) {
             const double ratio = g_durationSeconds > 0.0
                 ? (std::clamp)(seconds / g_durationSeconds, 0.0, 1.0) : 0.0;
             return left + static_cast<int>(std::llround(ratio * (right - left)));
         };
-        const auto fill = [&](int x1, int y1, int x2, int y2, COLORREF color) {
-            RECT rect{ x1, y1, x2, y2 };
-            HBRUSH brush = CreateSolidBrush(color);
-            FillRect(dc, &rect, brush);
-            DeleteObject(brush);
-        };
+
         fill(client.left, client.top, client.right, client.bottom, RGB(24, 27, 30));
         fill(left, middle - 3, right, middle + 4, RGB(92, 98, 104));
 
@@ -1181,15 +1183,9 @@ namespace
             POINT flag[3] = {
                 { x, 3 }, { x + (isA ? 8 : -8), 3 }, { x, 11 }
             };
-            HBRUSH brush = CreateSolidBrush(color);
-            HPEN pen = CreatePen(PS_SOLID, 1, color);
-            HGDIOBJ oldBrush = SelectObject(dc, brush);
-            HGDIOBJ oldPen = SelectObject(dc, pen);
+            SetDCBrushColor(dc, color);
+            SetDCPenColor(dc, color);
             Polygon(dc, flag, 3);
-            SelectObject(dc, oldBrush);
-            SelectObject(dc, oldPen);
-            DeleteObject(brush);
-            DeleteObject(pen);
         };
         if (g_videoLoaded && g_durationSeconds > 0.0) {
             if (g_boundaryA.valid) drawMarker(g_boundaryA.seconds, RGB(65, 220, 115), true);
@@ -1206,15 +1202,12 @@ namespace
         const int playX = xAt(playbackSeconds);
         fill(playX - 1, 1, playX + 2, client.bottom - 1, RGB(255, 255, 255));
         POINT head[3] = { { playX - 6, 1 }, { playX + 6, 1 }, { playX, 10 } };
-        HBRUSH headBrush = CreateSolidBrush(RGB(255, 255, 255));
-        HPEN headPen = CreatePen(PS_SOLID, 1, RGB(25, 25, 25));
-        HGDIOBJ oldBrush = SelectObject(dc, headBrush);
-        HGDIOBJ oldPen = SelectObject(dc, headPen);
+        SetDCBrushColor(dc, RGB(255, 255, 255));
+        SetDCPenColor(dc, RGB(25, 25, 25));
         Polygon(dc, head, 3);
+
         SelectObject(dc, oldBrush);
         SelectObject(dc, oldPen);
-        DeleteObject(headBrush);
-        DeleteObject(headPen);
     }
 
     void StopNavigationRepeat(HWND window)
