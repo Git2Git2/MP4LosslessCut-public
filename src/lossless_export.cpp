@@ -126,11 +126,10 @@ bool CreateTemp(const std::wstring& output, std::wstring& temp) {
     return false;
 }
 bool WritePacket(AVFormatContext* output, AVPacket* packet, AVStream* in,
-    AVStream* out, std::int64_t startUs, std::int64_t& previousDts, std::wstring& error) {
+    AVStream* out, std::int64_t startShift, std::int64_t& previousDts, std::wstring& error) {
     av_packet_rescale_ts(packet, in->time_base, out->time_base);
-    const auto shift = av_rescale_q(startUs, AV_TIME_BASE_Q, out->time_base);
-    if (packet->pts != AV_NOPTS_VALUE) packet->pts -= shift;
-    if (packet->dts != AV_NOPTS_VALUE) packet->dts -= shift;
+    if (packet->pts != AV_NOPTS_VALUE) packet->pts -= startShift;
+    if (packet->dts != AV_NOPTS_VALUE) packet->dts -= startShift;
     packet->stream_index = out->index;
     packet->pos = -1;
     if (packet->dts != AV_NOPTS_VALUE) {
@@ -309,11 +308,17 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     av_dict_free(&options);
     if (code < 0) { discard(); result.error = L"MP4ヘッダーを書き込めません: " + AvError(code); return result; }
 
+    std::int64_t startShift[2] = { 0, 0 };
+    for (int slot = 0; slot < 2; ++slot) {
+        if (inIndex[slot] < 0) continue;
+        startShift[slot] = av_rescale_q(
+            start.pts, start.timeBase, output.context->streams[outIndex[slot]]->time_base);
+    }
+
     PacketOwner packet;
     if (!packet.packet) { discard(); result.error = L"保存用パケットを確保できません。"; return result; }
     code = av_seek_frame(input.context, videoIndex, start.pts, AVSEEK_FLAG_BACKWARD);
     if (code < 0) { discard(); result.error = L"A地点へ移動できません: " + AvError(code); return result; }
-    const std::int64_t startUs = av_rescale_q(start.pts, start.timeBase, AV_TIME_BASE_Q);
     if (inVideo->codecpar->video_delay < 0 || inVideo->codecpar->video_delay > 32) {
         discard();
         result.error = L"映像の並べ替え深度が対応範囲外です。安全のため保存を中止しました。";
@@ -390,7 +395,7 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
                 }
             }
 
-            if (!WritePacket(output.context, packet.packet, in, out, startUs, lastDts[slot], result.error)) break;
+            if (!WritePacket(output.context, packet.packet, in, out, startShift[slot], lastDts[slot], result.error)) break;
             ++videoPackets;
         } else {
             if (audioPassedEnd) { av_packet_unref(packet.packet); continue; }
@@ -404,7 +409,7 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
             const bool beforeEnd =
                 av_compare_ts(packet.packet->pts, in->time_base, end.pts, end.timeBase) < 0;
             if (overlapsStart && beforeEnd) {
-                if (!WritePacket(output.context, packet.packet, in, out, startUs, lastDts[slot], result.error)) break;
+                if (!WritePacket(output.context, packet.packet, in, out, startShift[slot], lastDts[slot], result.error)) break;
                 ++audioPackets;
                 if (av_compare_ts(packetEnd, in->time_base, end.pts, end.timeBase) >= 0)
                     audioPassedEnd = true;
