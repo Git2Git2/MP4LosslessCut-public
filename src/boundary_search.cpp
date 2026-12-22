@@ -17,7 +17,6 @@ extern "C" {
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <vector>
 
 namespace
 {
@@ -62,12 +61,12 @@ namespace
             static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
         if (required <= 0)
             return false;
-        std::vector<char> buffer(static_cast<std::size_t>(required));
+        std::string converted(static_cast<std::size_t>(required), '\0');
         if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.c_str(),
-            static_cast<int>(value.size()), buffer.data(), required,
+            static_cast<int>(value.size()), converted.data(), required,
             nullptr, nullptr) != required)
             return false;
-        output.assign(buffer.begin(), buffer.end());
+        output = std::move(converted);
         return true;
     }
 
