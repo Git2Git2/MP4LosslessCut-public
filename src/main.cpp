@@ -1550,10 +1550,14 @@ namespace
             if (item && item->CtlType == ODT_BUTTON) {
                 const bool disabled = (item->itemState & ODS_DISABLED) != 0;
                 const bool pressed = (item->itemState & ODS_SELECTED) != 0;
-                HBRUSH face = CreateSolidBrush(disabled ? RGB(35,35,35) : (pressed ? RGB(72,92,112) : RGB(52,58,64)));
-                FillRect(item->hDC, &item->rcItem, face); DeleteObject(face);
-                HBRUSH edge = CreateSolidBrush(pressed ? RGB(125,155,185) : RGB(92,98,104));
-                FrameRect(item->hDC, &item->rcItem, edge); DeleteObject(edge);
+                HBRUSH brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+                const COLORREF previousBrushColor = SetDCBrushColor(item->hDC,
+                    disabled ? RGB(35,35,35) : (pressed ? RGB(72,92,112) : RGB(52,58,64)));
+                FillRect(item->hDC, &item->rcItem, brush);
+                SetDCBrushColor(item->hDC,
+                    pressed ? RGB(125,155,185) : RGB(92,98,104));
+                FrameRect(item->hDC, &item->rcItem, brush);
+                SetDCBrushColor(item->hDC, previousBrushColor);
                 wchar_t caption[128]{}; GetWindowTextW(item->hwndItem, caption, _countof(caption));
                 SetBkMode(item->hDC, TRANSPARENT);
                 SetTextColor(item->hDC, disabled ? RGB(125,125,125) : RGB(235,238,240));
