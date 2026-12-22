@@ -6,7 +6,7 @@
 #include <commctrl.h>
 
 #include "media_probe.h"
-#include "boundary_search.h"
+#include "boundary_interval.h"
 #include "video_renderer.h"
 #include "video_playback.h"
 #include "audio_playback.h"
@@ -55,7 +55,6 @@ namespace
     constexpr UINT kProbeCompletedMessage = WM_APP + 1;
     constexpr UINT kPlaybackFrameMessage = WM_APP + 2;
     constexpr UINT kPlaybackEndedMessage = WM_APP + 3;
-    constexpr UINT kBoundarySearchCompletedMessage = WM_APP + 4;
     constexpr UINT kNavigationCompletedMessage = WM_APP + 5;
     constexpr UINT kSeekPreviewFrameMessage = WM_APP + 6;
     constexpr UINT kSaveCompletedMessage = WM_APP + 7;
@@ -71,13 +70,6 @@ namespace
     };
 
     struct SaveWorkerResult { LosslessExportResult result; };
-
-    struct BoundaryWorkerResult
-    {
-        std::uint64_t generation = 0;
-        bool isStartBoundary = false;
-        BoundarySearchResult search;
-    };
 
     HWND g_videoWindow = nullptr;
     VideoRenderer g_videoRenderer;
@@ -130,8 +122,6 @@ namespace
             L"指定位置から再生しています。",
             L"再生が終了しました。",
             L"MP4を解析しています...",
-            L"A境界を検索しています...",
-            L"B境界を検索しています...",
             L"A地点を設定しました。",
             L"B地点を設定しました。"
         };
@@ -165,13 +155,6 @@ namespace
     bool g_isSaving = false;
     std::thread g_saveThread;
     std::atomic_bool g_cancelSave{ false };
-
-    std::thread g_boundaryThread;
-    std::atomic_bool g_cancelBoundary{ false };
-    std::mutex g_boundaryMutex;
-    std::unique_ptr<BoundaryWorkerResult> g_boundaryResult;
-    bool g_boundarySearchActive = false;
-    std::uint64_t g_boundaryGeneration = 0;
 
     NavigationWorker g_navigationWorker;
     bool g_navigationActive = false;
@@ -326,13 +309,13 @@ namespace
 
         if (g_seekBar) InvalidateRect(g_seekBar, nullptr, FALSE);
         const bool canSetBoundary =
-            g_videoLoaded && !g_isLoading && !g_isSaving && !g_boundarySearchActive && g_displayedFramePoint.valid;
+            g_videoLoaded && !g_isLoading && !g_isSaving && g_displayedFramePoint.valid;
         if (g_setAButton) EnableWindow(g_setAButton, canSetBoundary);
         if (g_setBButton) EnableWindow(g_setBButton, canSetBoundary);
         if (g_seekBar)
             EnableWindow(g_seekBar,
-                g_videoLoaded && g_durationSeconds > 0.0 && !g_isSaving && !g_boundarySearchActive);
-        const bool canNavigate = g_videoLoaded && !g_isLoading && !g_isSaving && !g_boundarySearchActive;
+                g_videoLoaded && g_durationSeconds > 0.0 && !g_isSaving);
+        const bool canNavigate = g_videoLoaded && !g_isLoading && !g_isSaving;
         if (g_previousFrameButton) EnableWindow(g_previousFrameButton, canNavigate);
         if (g_nextFrameButton) EnableWindow(g_nextFrameButton, canNavigate);
         if (g_previousKeyframeButton) EnableWindow(g_previousKeyframeButton, canNavigate);
@@ -341,23 +324,9 @@ namespace
         if (g_seekBar && g_navigationActive) EnableWindow(g_seekBar, FALSE);
         if (g_saveButton)
             EnableWindow(g_saveButton, g_isSaving ||
-                (g_videoLoaded && !g_isLoading && !g_boundarySearchActive &&
+                (g_videoLoaded && !g_isLoading &&
                 IsValidBoundaryInterval(g_boundaryA, g_boundaryB)));
         if (g_playButton) EnableWindow(g_playButton, g_videoLoaded && !g_isSaving && !g_isLoading);
-    }
-
-    void CancelBoundarySearch()
-    {
-        ++g_boundaryGeneration;
-        g_cancelBoundary.store(true);
-        if (g_boundaryThread.joinable())
-            g_boundaryThread.join();
-        {
-            std::lock_guard<std::mutex> lock(g_boundaryMutex);
-            g_boundaryResult.reset();
-        }
-        g_boundarySearchActive = false;
-        g_cancelBoundary.store(false);
     }
 
     void CancelNavigation(HWND window = nullptr)
@@ -390,8 +359,7 @@ namespace
 
     void StartNavigation(HWND window, NavigationKind kind)
     {
-        if (!g_videoLoaded || g_isLoading || g_boundarySearchActive ||
-            g_sourcePath.empty())
+        if (!g_videoLoaded || g_isLoading || g_sourcePath.empty())
             return;
 
         // PositionSeconds tracks the frame currently handed to the UI, unlike
@@ -467,122 +435,6 @@ namespace
         UpdateBoundaryUi();
         if (g_boundaryA.valid && g_boundaryB.valid && !IsValidBoundaryInterval(g_boundaryA, g_boundaryB))
             SetStatusMessage(L"A地点はB地点より前に設定してください。");
-    }
-
-    void StartBoundarySearch(HWND window, bool isStartBoundary)
-    {
-        if (!g_videoLoaded || g_isLoading || g_boundarySearchActive ||
-            g_sourcePath.empty())
-            return;
-
-        CancelNavigation(window);
-        if (g_boundaryThread.joinable())
-            g_boundaryThread.join();
-
-        const double requestedSeconds = (std::clamp)(
-            CurrentPlaybackPositionSeconds(), 0.0, g_durationSeconds);
-        const std::wstring path = g_sourcePath;
-        const std::uint64_t generation = ++g_boundaryGeneration;
-        g_cancelBoundary.store(false);
-        g_boundarySearchActive = true;
-        if (isStartBoundary)
-            g_boundaryA = BoundaryPoint{};
-        else
-            g_boundaryB = BoundaryPoint{};
-        UpdateBoundaryUi();
-        SetStatusMessage(
-            isStartBoundary ? L"A境界を検索しています..." : L"B境界を検索しています...");
-
-        try
-        {
-            g_boundaryThread = std::thread([window, path, requestedSeconds,
-                isStartBoundary, generation]()
-            {
-                try
-                {
-                    auto worker = std::make_unique<BoundaryWorkerResult>();
-                    worker->generation = generation;
-                    worker->isStartBoundary = isStartBoundary;
-                    worker->search = FindSafeBoundary(
-                        path, requestedSeconds,
-                        BoundarySearchDirection::AtOrAfter,
-                        g_cancelBoundary);
-                    {
-                        std::lock_guard<std::mutex> lock(g_boundaryMutex);
-                        g_boundaryResult = std::move(worker);
-                    }
-                }
-                catch (...)
-                {
-                    std::lock_guard<std::mutex> lock(g_boundaryMutex);
-                    g_boundaryResult.reset();
-                }
-                PostMessageW(window, kBoundarySearchCompletedMessage,
-                    static_cast<WPARAM>(generation), 0);
-            });
-        }
-        catch (...)
-        {
-            g_boundarySearchActive = false;
-            SetStatusMessage( L"境界検索スレッドを開始できませんでした。");
-            UpdateBoundaryUi();
-        }
-    }
-
-    void HandleBoundarySearchCompleted(std::uint64_t messageGeneration)
-    {
-        if (messageGeneration != g_boundaryGeneration)
-            return;
-
-        std::unique_ptr<BoundaryWorkerResult> worker;
-        {
-            std::lock_guard<std::mutex> lock(g_boundaryMutex);
-            worker = std::move(g_boundaryResult);
-        }
-
-        if (!worker)
-        {
-            if (g_boundarySearchActive)
-            {
-                g_boundarySearchActive = false;
-                SetStatusMessage( L"境界検索結果を受け取れませんでした。");
-                UpdateBoundaryUi();
-            }
-            return;
-        }
-        if (worker->generation != g_boundaryGeneration)
-            return;
-
-        if (g_boundaryThread.joinable())
-            g_boundaryThread.join();
-        g_boundarySearchActive = false;
-
-        if (worker->search.success && worker->search.point.valid)
-        {
-            if (worker->isStartBoundary)
-                g_boundaryA = worker->search.point;
-            else
-                g_boundaryB = worker->search.point;
-
-            SetStatusMessage(
-                worker->isStartBoundary
-                    ? L"A境界を設定しました。表示時刻は実際に採用されたIDR境界です。"
-                    : L"B境界を設定しました。Bは終了位置として含まれません。");
-        }
-        else
-        {
-            SetStatusMessage( worker->search.error.empty()
-                ? L"安全なIDR境界を確定できませんでした。"
-                : worker->search.error.c_str());
-        }
-
-        UpdateBoundaryUi();
-        if (g_boundaryA.valid && g_boundaryB.valid &&
-            !IsValidBoundaryInterval(g_boundaryA, g_boundaryB))
-        {
-            SetStatusMessage(
-                L"A境界がB境界より後です。AまたはBを設定し直してください。");
-        }
     }
 
     void UpdateLayout(HWND window)
@@ -1080,7 +932,6 @@ namespace
         DragQueryFileW(drop, 0, path.data(), static_cast<UINT>(path.size()));
         DragFinish(drop);
 
-        CancelBoundarySearch();
         CancelNavigation(nullptr);
         g_boundaryA = BoundaryPoint{};
         g_boundaryB = BoundaryPoint{};
@@ -1403,9 +1254,6 @@ namespace
         case kProbeCompletedMessage:
             HandleProbeCompleted(window);
             return 0;
-        case kBoundarySearchCompletedMessage:
-            HandleBoundarySearchCompleted(static_cast<std::uint64_t>(wParam));
-            return 0;
         case kPlaybackFrameMessage:
             HandlePlaybackFrame();
             return 0;
@@ -1430,8 +1278,6 @@ namespace
             return 0;
         }
         case WM_HSCROLL:
-            if (g_boundarySearchActive)
-                return 0;
             if (reinterpret_cast<HWND>(lParam) == g_seekBar) {
                 const int code = LOWORD(wParam);
                 const bool thumbTrack = code == TB_THUMBTRACK;
@@ -1578,7 +1424,6 @@ namespace
             KillTimer(window, kUiTimerId);
             StopSeekPreview(window);
             StopNavigationRepeat(window);
-            CancelBoundarySearch();
             CancelNavigation(window);
             CancelPlaybackStartup(window);
             g_playback.Stop();

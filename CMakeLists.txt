@@ -21,7 +21,7 @@ add_executable(MP4LosslessCut WIN32
     src/mp4_duration_patcher.cpp
     src/media_probe.cpp
     src/access_unit_inspector.cpp
-    src/boundary_search.cpp
+    src/boundary_interval.cpp
     src/nal_inspector.cpp
     src/video_renderer.cpp
     src/video_playback.cpp
@@ -60,7 +60,7 @@ if(BUILD_TESTING)
         tests/nal_inspector_tests.cpp
         src/nal_inspector.cpp
         src/access_unit_inspector.cpp
-        src/boundary_search.cpp
+        src/boundary_interval.cpp
     )
     target_compile_features(stage6_nal_tests PRIVATE cxx_std_20)
     target_include_directories(stage6_nal_tests PRIVATE src ${FFMPEG_INCLUDE_DIRS})

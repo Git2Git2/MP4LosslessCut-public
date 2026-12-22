@@ -67,7 +67,13 @@ bool VideoPlayback::Start(const std::wstring& path, HWND notifyWindow, UINT fram
         paused_ = false;
         waitingForFrame_ = false;
     }
-    worker_ = std::thread(&VideoPlayback::Run, this, std::move(utf8), startSeconds);
+    try {
+        worker_ = std::thread(&VideoPlayback::Run, this, std::move(utf8), startSeconds);
+    } catch (...) {
+        stopping_.store(true);
+        error = L"映像再生スレッドを開始できません。";
+        return false;
+    }
     return true;
 }
 

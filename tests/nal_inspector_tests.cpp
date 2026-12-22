@@ -1,6 +1,6 @@
 #include "nal_inspector.h"
 #include "access_unit_inspector.h"
-#include "boundary_search.h"
+#include "boundary_interval.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
