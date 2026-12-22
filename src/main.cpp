@@ -65,7 +65,6 @@ namespace
     struct ProbeResult
     {
         bool success = false;
-        std::wstring summary;
         std::wstring error;
         VideoFrame firstFrame;
         double durationSeconds = 0.0;
@@ -923,7 +922,7 @@ namespace
             auto result = std::make_unique<ProbeResult>();
             try {
                 result->success = ProbeMp4File(
-                    path, g_cancelProbe, result->summary, result->error, result->firstFrame,
+                    path, g_cancelProbe, result->error, result->firstFrame,
                     result->durationSeconds);
             }
             catch (const std::exception&) {
