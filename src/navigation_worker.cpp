@@ -243,6 +243,8 @@ void NavigationWorker::Run(std::wstring path, double currentSeconds,
                                 avcodec_flush_buffers(codec.value);
                                 bool selected = false;
                                 std::int64_t selectedUs = 0;
+                                const std::int64_t originUs = av_rescale_q(
+                                    origin, stream->time_base, AV_TIME_BASE_Q);
                                 auto inspectFrame = [&](AVFrame* decoded) -> bool {
                                     if (cancelled_.load()) return false;
                                     const std::int64_t pts = decoded->best_effort_timestamp;
@@ -252,8 +254,6 @@ void NavigationWorker::Run(std::wstring path, double currentSeconds,
                                     }
                                     const std::int64_t absoluteUs = av_rescale_q(
                                         pts, stream->time_base, AV_TIME_BASE_Q);
-                                    const std::int64_t originUs = av_rescale_q(
-                                        origin, stream->time_base, AV_TIME_BASE_Q);
                                     const std::int64_t frameUs = absoluteUs - originUs;
                                     const bool decodedKeyframe =
                                         (decoded->flags & AV_FRAME_FLAG_KEY) != 0;
