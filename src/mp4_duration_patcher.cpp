@@ -146,22 +146,18 @@ namespace
             (version == 0 || version == 1);
     }
 
-    bool ReadDurationField(HANDLE file, const Box& box, bool trackHeader,
+    bool ReadTrackDurationField(HANDLE file, const Box& trackHeader,
         std::uint64_t& offset, bool& wide)
     {
         std::uint8_t version = 0;
-        if (!ReadVersion(file, box, version))
+        if (!ReadVersion(file, trackHeader, version))
             return false;
 
-        const std::uint64_t relative = trackHeader
-            ? (version == 0 ? 20u : 28u)
-            : (version == 0 ? 16u : 24u);
         wide = version == 1;
-        offset = box.Payload() + relative;
+        offset = trackHeader.Payload() + (wide ? 28u : 20u);
         const std::uint64_t fieldSize = wide ? 8u : 4u;
-        if (offset > box.End() || fieldSize > box.End() - offset)
-            return false;
-        return true;
+        return offset <= trackHeader.End() &&
+            fieldSize <= trackHeader.End() - offset;
     }
 
     bool ReadMovieTimescale(HANDLE file, const Box& movieHeader,
@@ -409,7 +405,7 @@ namespace
             const std::uint64_t mediaDuration = desiredDuration - emptyDuration;
             std::uint64_t trackDurationOffset = 0;
             bool trackDurationWide = false;
-            if (!ReadDurationField(file, trackHeader, true,
+            if (!ReadTrackDurationField(file, trackHeader,
                 trackDurationOffset, trackDurationWide) ||
                 !AddDurationPatch(patches, mediaDurationOffset,
                     mediaDurationWide, mediaDuration) ||
