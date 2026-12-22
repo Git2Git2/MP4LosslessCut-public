@@ -1,5 +1,5 @@
 #pragma once
-#include "boundary_search.h"
+#include "boundary_interval.h"
 #include <atomic>
 #include <cstdint>
 #include <string>
