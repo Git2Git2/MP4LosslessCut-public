@@ -254,10 +254,9 @@ void SeekPreviewWorker::Run(std::wstring path)
     if (codec.value &&
         avcodec_parameters_to_context(codec.value, stream->codecpar) >= 0) {
         codec.value->pkt_timebase = stream->time_base;
-        // Let FFmpeg select its optimal decoder thread count and use both
-        // frame- and slice-level parallelism where the codec supports them.
+        // Avoid frame-thread pipeline latency when decoding a seek preview.
         codec.value->thread_count = 0;
-        codec.value->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+        codec.value->thread_type = FF_THREAD_SLICE;
         if (hardwareDevice && hardwareState.pixelFormat != AV_PIX_FMT_NONE) {
             codec.value->opaque = &hardwareState;
             codec.value->get_format = SelectPreviewHardwareFormat;
@@ -275,7 +274,7 @@ void SeekPreviewWorker::Run(std::wstring path)
             avcodec_parameters_to_context(codec.value, stream->codecpar) >= 0) {
             codec.value->pkt_timebase = stream->time_base;
             codec.value->thread_count = 0;
-            codec.value->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+            codec.value->thread_type = FF_THREAD_SLICE;
             decoderOpened = avcodec_open2(codec.value, decoder, nullptr) >= 0;
         }
     }
