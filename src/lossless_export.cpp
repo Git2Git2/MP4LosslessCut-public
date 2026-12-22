@@ -396,7 +396,8 @@ bool ValidateExportedMp4(const std::string& path,
         error = L"保存後検証で映像コーデック情報が元ファイルと一致しません。";
         return false;
     }
-    if ((sourceAudio != nullptr) != (audioIndex >= 0)) {        error = L"保存後検証で音声トラックの有無が元ファイルと一致しません。";
+    if ((sourceAudio != nullptr) != (audioIndex >= 0)) {
+        error = L"保存後検証で音声トラックの有無が元ファイルと一致しません。";
         return false;
     }
     if (audioIndex >= 0) {
