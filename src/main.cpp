@@ -117,7 +117,6 @@ namespace
     bool g_playbackActive = false;
     bool g_playbackPaused = false;
     std::wstring g_sourcePath;
-    std::wstring g_outputPath;
     LosslessSourceIdentity g_sourceIdentity;
     void SetStatusMessage(const wchar_t* message)
     {
@@ -639,7 +638,6 @@ namespace
         g_isSaving = true;
         g_seekDragging = false;
         g_cancelSave.store(false);
-        g_outputPath = outputPath;
         DragAcceptFiles(window, FALSE);
         SetWindowTextW(g_saveButton, L"キャンセル");
         UpdateBoundaryUi();
@@ -994,7 +992,6 @@ namespace
         {
             SetStatusMessage( result->error.c_str());
             g_sourcePath.clear();
-            g_outputPath.clear();
             g_videoLoaded = false;
             UpdateBoundaryUi();
             EnableWindow(g_playButton, FALSE);
@@ -1104,7 +1101,6 @@ namespace
         g_durationSeconds = 0.0;
         g_sourcePath = path.data();
         g_sourceIdentity = LosslessSourceIdentity{};
-        g_outputPath.clear();
 
         if (!HasMp4Extension(g_sourcePath))
         {
