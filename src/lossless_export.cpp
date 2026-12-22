@@ -367,32 +367,26 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
                 av_compare_ts(packet.packet->pts, in->time_base, end.pts, end.timeBase) >= 0;
             if (!bBoundarySeen && atOrAfterB) {
                 bBoundarySeen = true;
-                if (atOrAfterB)
-                    packet.packet->flags |= AV_PKT_FLAG_DISCARD;
                 if (videoReorderDepth == 0) {
                     if (!foundBFrame) {
                         result.error = L"B地点と一致する映像フレームが見つかりません。B地点は変更せず保存を中止しました。";
                         break;
                     }
                     videoEndClosed = true;
-                }
-            } else if (bBoundarySeen) {
-                if (packetsAfterB >= videoReorderDepth) {
-                    videoEndClosed = true;
                     av_packet_unref(packet.packet);
-                    if (!foundBFrame)
-                        result.error = L"B地点と一致する映像フレームを並べ替え範囲内で確認できません。安全のため保存を中止しました。";
-                    if (!result.error.empty()) break;
                     continue;
                 }
+                packet.packet->flags |= AV_PKT_FLAG_DISCARD;
+            } else if (bBoundarySeen) {
                 ++packetsAfterB;
                 if (atOrAfterB)
                     packet.packet->flags |= AV_PKT_FLAG_DISCARD;
-                if (packetsAfterB == videoReorderDepth) {
+                if (packetsAfterB >= videoReorderDepth) {
                     videoEndClosed = true;
-                    if (!foundBFrame)
+                    if (!foundBFrame) {
                         result.error = L"B地点と一致する映像フレームを並べ替え範囲内で確認できません。安全のため保存を中止しました。";
-                    if (!result.error.empty()) break;
+                        break;
+                    }
                 }
             }
 
