@@ -197,7 +197,8 @@ bool DecodeVideoBoundary(AVFormatContext* format, AVStream* stream,
         return false;
     }
 
-    bool sawVisibleFrame = false;    std::int64_t firstVisibleFramePts = AV_NOPTS_VALUE;
+    bool sawVisibleFrame = false;
+    std::int64_t firstVisibleFramePts = AV_NOPTS_VALUE;
     std::int64_t lastVisibleFramePts = AV_NOPTS_VALUE;
     bool checkedStartPacket = false;
     std::int64_t previousDts = AV_NOPTS_VALUE;
@@ -595,7 +596,8 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     }
     AVStream* inVideo = input.context->streams[videoIndex];
     if (av_cmp_q(inVideo->time_base, start.timeBase) || av_cmp_q(inVideo->time_base, end.timeBase)) {
-        discard(); result.error = L"境界検索後に映像の時間単位が変化しました。"; return result;    }
+        discard(); result.error = L"境界検索後に映像の時間単位が変化しました。"; return result;
+    }
     if (end.pts <= start.pts ||
         (start.pts < 0 && end.pts > std::numeric_limits<std::int64_t>::max() + start.pts)) {
         discard(); result.error = L"A/Bの映像時刻が正しい順序ではありません。"; return result;
@@ -795,3 +797,39 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         std::wstring patchError;
         if (!PatchMp4PresentationDuration(tempPath,
             static_cast<std::uint32_t>(movieTimescale),
+            static_cast<std::uint64_t>(targetDuration), patchError)) {
+            result.error = L"MP4の再生終了位置を確定できません: " + patchError;
+        }
+    }
+    if (!result.cancelled && result.error.empty()) {
+        std::wstring validationError;
+        if (!ValidateExportedMp4(tempUtf8, inVideo->codecpar,
+            audioIndex >= 0 ? input.context->streams[audioIndex]->codecpar : nullptr,
+            inVideo, audioIndex >= 0 ? input.context->streams[audioIndex] : nullptr,
+            static_cast<std::uint32_t>(movieTimescale),
+            static_cast<std::uint64_t>(targetDuration), cancelled, validationError)) {
+            if (cancelled.load()) result.cancelled = true;
+            else result.error = validationError.empty()
+                ? L"保存後検証に失敗しました。" : validationError;
+        }
+    }
+
+    if (result.cancelled || !result.error.empty() || !sourceLock.Unchanged()) {
+        if (!result.cancelled && result.error.empty())
+            result.error = L"保存中に元ファイルの変更を検出したため、出力を破棄しました。";
+        discard();
+        if (result.cancelled) result.error = L"保存をキャンセルしました。一時ファイルは破棄しました。";
+        return result;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA outputInfo{};
+    if (!GetFileAttributesExW(tempPath.c_str(), GetFileExInfoStandard, &outputInfo) ||
+        (outputInfo.nFileSizeHigh == 0 && outputInfo.nFileSizeLow == 0)) {
+        discard(); result.error = L"保存した一時ファイルを確認できないか、空のファイルです。"; return result;
+    }
+    if (!MoveFileW(tempPath.c_str(), outputPath.c_str())) {
+        discard(); result.error = L"完成ファイル名へ変更できません。既存ファイルを上書きしないため保存を中止しました。";
+        return result;
+    }
+    result.success = true;
+    return result;
+}
