@@ -14,7 +14,6 @@ extern "C" {
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <vector>
 #include <utility>
 
 namespace
@@ -24,10 +23,11 @@ namespace
         const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
             path.c_str(), -1, nullptr, 0, nullptr, nullptr);
         if (size <= 1) return {};
-        std::vector<char> buffer(static_cast<size_t>(size));
+        std::string result(static_cast<size_t>(size), '\0');
         if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, buffer.data(), size, nullptr, nullptr)) return {};
-        return std::string(buffer.data());
+            path.c_str(), -1, result.data(), size, nullptr, nullptr)) return {};
+        result.pop_back();
+        return result;
     }
 
     std::wstring ErrorText(int code)
