@@ -695,6 +695,7 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     std::uint32_t packetsAfterB = 0;
     std::int64_t sourceLastVisiblePts = AV_NOPTS_VALUE;
     std::int64_t expectedLastFrameOffset = AV_NOPTS_VALUE;
+    AVRational expectedLastFrameTimeBase{ 0, 1 };
     bool audioPassedEnd = audioIndex < 0;
     bool reachedEof = false;
     std::uint64_t videoPackets = 0, audioPackets = 0;
@@ -794,6 +795,7 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         if (!outputVideo || outputVideo->time_base.num <= 0 || outputVideo->time_base.den <= 0) {
             result.error = L"出力映像の時間単位を確認できません。";
         } else {
+            expectedLastFrameTimeBase = outputVideo->time_base;
             const std::int64_t convertedLastPts =
                 av_rescale_q(sourceLastVisiblePts, inVideo->time_base, outputVideo->time_base);
             if (convertedLastPts == AV_NOPTS_VALUE ||
@@ -835,8 +837,7 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
             inVideo, audioIndex >= 0 ? input.context->streams[audioIndex] : nullptr,
             static_cast<std::uint32_t>(movieTimescale),
             static_cast<std::uint64_t>(targetDuration), expectedLastFrameOffset,
-            output.context ? output.context->streams[outIndex[0]]->time_base : AVRational{ 0, 1 },
-            cancelled, validationError)) {
+            expectedLastFrameTimeBase, cancelled, validationError)) {
             if (cancelled.load()) result.cancelled = true;
             else result.error = validationError.empty()
                 ? L"保存後検証に失敗しました。" : validationError;
