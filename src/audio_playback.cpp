@@ -503,7 +503,7 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
             return true;
         };
 
-        while (!inputEnded && !stopping_.load() &&
+        while (!inputEnded && !stopping_.load() && !paused_.load() &&
             queuedBytes() < maxQueuedBytes) {
             const int readResult = av_read_frame(format.value, packet.value);
             if (readResult < 0) {
