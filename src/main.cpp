@@ -4,6 +4,7 @@
 #include <shellapi.h>
 #include <commdlg.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 
 #include "media_probe.h"
 #include "boundary_interval.h"
@@ -31,6 +32,8 @@ extern "C"
 #include <string>
 #include <thread>
 #include <vector>
+
+#pragma comment(lib, "dwmapi.lib")
 
 namespace
 {
@@ -540,11 +543,10 @@ namespace
         g_cancelSave.store(false);
         DragAcceptFiles(window, TRUE);
         SetWindowTextW(g_saveButton, L"保存");
-        if (owned && owned->result.success)
-        else if (owned)
+        if (owned && !owned->result.success)
             SetStatusMessage(owned->result.error.empty()
                 ? L"保存に失敗しました。" : owned->result.error.c_str());
-        else
+        else if (!owned)
             SetStatusMessage(L"保存結果を受け取れませんでした。");
         UpdateBoundaryUi();
     }
@@ -1125,6 +1127,8 @@ namespace
         {
         case WM_CREATE:
         {
+            const BOOL useDarkTitleBar = TRUE;
+            DwmSetWindowAttribute(window, 20, &useDarkTitleBar, sizeof(useDarkTitleBar));
             HMENU systemMenu = GetSystemMenu(window, FALSE);
             if (systemMenu) {
                 AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr);
