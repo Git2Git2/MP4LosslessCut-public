@@ -372,6 +372,7 @@ namespace
 
     void CancelPlaybackStartup(HWND window);
     void StopSeekPreview(HWND window);
+    void StopNavigationRepeat(HWND window);
 
     void StartNavigation(HWND window, NavigationKind kind)
     {
