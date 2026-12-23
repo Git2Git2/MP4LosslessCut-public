@@ -243,6 +243,14 @@ namespace
         lastDisplayedTotal = total;
     }
 
+    void UpdatePlaybackTimer(HWND window)
+    {
+        if (g_playbackActive && !g_playbackPaused)
+            SetTimer(window, kUiTimerId, 100, nullptr);
+        else
+            KillTimer(window, kUiTimerId);
+    }
+
     void UpdateTimelineUi(double seconds)
     {
         if (g_durationSeconds <= 0.0)
@@ -357,6 +365,7 @@ namespace
 
         g_playbackActive = false;
         g_playbackPaused = false;
+        UpdatePlaybackTimer(window);
         SetWindowTextW(g_playButton, L"再生");
         std::wstring error;
         g_navigationActive = true;
@@ -473,6 +482,7 @@ namespace
         DiscardQueuedPlaybackMessages(window);
         g_playbackActive = false;
         g_playbackPaused = false;
+        UpdatePlaybackTimer(window);
         SetWindowTextW(g_playButton, L"再生");
         g_isSaving = true;
         g_seekDragging = false;
@@ -592,6 +602,7 @@ namespace
             g_audioPlayback.Stop();
             g_playbackActive = false;
             g_playbackPaused = false;
+            UpdatePlaybackTimer(window);
             SetWindowTextW(g_playButton, L"再生");
             SetStatusMessage(L"映像の再生準備ができませんでした。");
             UpdateBoundaryUi();
@@ -633,6 +644,7 @@ namespace
         DiscardQueuedPlaybackMessages(window);
         g_playbackActive = false;
         g_playbackPaused = false;
+        UpdatePlaybackTimer(window);
 
         std::wstring error;
         if (!g_seekPreviewWorker.Start(g_sourcePath, window,
@@ -729,6 +741,7 @@ namespace
         } else {
             SetWindowTextW(g_playButton, wasPaused ? L"再開" : L"再生");
         }
+        UpdatePlaybackTimer(GetParent(g_seekBar));
         UpdateBoundaryUi();
     }
 
@@ -878,12 +891,14 @@ namespace
             g_playbackActive = true;
             g_playbackPaused = false;
             SetWindowTextW(g_playButton, L"一時停止");
+            UpdatePlaybackTimer(window);
             UpdateTimelineUi(CurrentPlaybackPositionSeconds());
         } else {
             g_playback.TogglePause();
             g_audioPlayback.TogglePause();
             g_playbackPaused = !g_playbackPaused;
             SetWindowTextW(g_playButton, g_playbackPaused ? L"再開" : L"一時停止");
+            UpdatePlaybackTimer(window);
             UpdateTimelineUi(CurrentPlaybackPositionSeconds());
         }
     }
@@ -925,6 +940,7 @@ namespace
         DiscardQueuedPlaybackMessages(window);
         g_playbackActive = false;
         g_playbackPaused = false;
+        UpdatePlaybackTimer(window);
         SetWindowTextW(g_playButton, L"再生");
         EnableWindow(g_playButton, FALSE);
         EnableWindow(g_seekBar, FALSE);
@@ -1224,7 +1240,6 @@ namespace
                 SetStatusMessage( rendererError.empty() ? L"映像表示領域を作成できません。" : rendererError.c_str());
 
             DragAcceptFiles(window, TRUE);
-            SetTimer(window, kUiTimerId, 100, nullptr);
             return 0;
         }
         case WM_SIZE:
@@ -1253,6 +1268,7 @@ namespace
             CancelPlaybackStartup(window);
             g_playbackActive = false;
             g_playbackPaused = false;
+            UpdatePlaybackTimer(window);
             g_audioPlayback.Stop();
             SetWindowTextW(g_playButton, L"再生");
             UpdateTimelineUi(finalSeconds);
