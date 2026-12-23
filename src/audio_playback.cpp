@@ -58,6 +58,12 @@ namespace
 
 namespace
 {
+    int InterruptAudioIo(void* opaque) noexcept
+    {
+        const auto* stopping = static_cast<const std::atomic_bool*>(opaque);
+        return stopping && stopping->load() ? 1 : 0;
+    }
+
     std::string ToUtf8Path(const std::wstring& path)
     {
         const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
@@ -351,6 +357,13 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
     if (utf8.empty()) { AudioDiagnostic(L"path conversion failed"); return; }
 
     FormatOwner format;
+    format.value = avformat_alloc_context();
+    if (!format.value) {
+        AudioDiagnostic(L"could not allocate input context");
+        return;
+    }
+    format.value->interrupt_callback.callback = InterruptAudioIo;
+    format.value->interrupt_callback.opaque = &stopping_;
     if (avformat_open_input(&format.value, utf8.c_str(), nullptr, nullptr) < 0) {
         AudioDiagnostic(L"could not open input"); return;
     }
