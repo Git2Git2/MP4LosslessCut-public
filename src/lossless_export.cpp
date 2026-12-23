@@ -337,7 +337,7 @@ bool ValidateExportedMp4(const std::string& path,
     const AVCodecParameters* sourceVideo, const AVCodecParameters* sourceAudio,
     const AVStream* sourceVideoStream, const AVStream* sourceAudioStream,
     std::uint32_t movieTimescale, std::uint64_t targetDuration,
-    std::int64_t expectedLastFrameOffset,
+    std::int64_t expectedLastFrameOffset, AVRational expectedLastFrameTimeBase,
     const std::atomic_bool& cancelled, std::wstring& error) {
     InterruptState interrupt{ &cancelled };
     FormatOwner verified;
@@ -486,11 +486,19 @@ bool ValidateExportedMp4(const std::string& path,
     }
     if (expectedLastFrameOffset == AV_NOPTS_VALUE ||
         expectedLastFrameOffset < 0 ||
-        video->start_time > std::numeric_limits<std::int64_t>::max() - expectedLastFrameOffset) {
+        expectedLastFrameTimeBase.num <= 0 || expectedLastFrameTimeBase.den <= 0) {
         error = L"保存後検証で末尾映像フレームの期待時刻を確定できません。";
         return false;
     }
-    const std::int64_t expectedLastFramePts = video->start_time + expectedLastFrameOffset;
+    const std::int64_t expectedOffsetInStreamTimeBase =
+        av_rescale_q(expectedLastFrameOffset, expectedLastFrameTimeBase, video->time_base);
+    if (expectedOffsetInStreamTimeBase == AV_NOPTS_VALUE ||
+        expectedOffsetInStreamTimeBase < 0 ||
+        video->start_time > std::numeric_limits<std::int64_t>::max() - expectedOffsetInStreamTimeBase) {
+        error = L"保存後検証で末尾映像フレームの期待時刻を変換できません。";
+        return false;
+    }
+    const std::int64_t expectedLastFramePts = video->start_time + expectedOffsetInStreamTimeBase;
     if (!DecodeVideoBoundary(verified.context, video, video->start_time,
         videoEnd, true, AV_NOPTS_VALUE, cancelled, error))
         return false;
@@ -827,6 +835,7 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
             inVideo, audioIndex >= 0 ? input.context->streams[audioIndex] : nullptr,
             static_cast<std::uint32_t>(movieTimescale),
             static_cast<std::uint64_t>(targetDuration), expectedLastFrameOffset,
+            output.context ? output.context->streams[outIndex[0]]->time_base : AVRational{ 0, 1 },
             cancelled, validationError)) {
             if (cancelled.load()) result.cancelled = true;
             else result.error = validationError.empty()
