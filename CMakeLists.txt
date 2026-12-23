@@ -15,6 +15,11 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 # This avoids requiring a separate pkg-config executable on the build runner.
 find_package(FFMPEG REQUIRED)
 
+if(MSVC)
+    enable_language(RC)
+    configure_file(resources/app_icon.rc.in ${CMAKE_CURRENT_BINARY_DIR}/app_icon.rc @ONLY)
+endif()
+
 add_executable(MP4LosslessCut WIN32
     src/main.cpp
     src/lossless_export.cpp
@@ -29,6 +34,10 @@ add_executable(MP4LosslessCut WIN32
     src/seek_preview_worker.cpp
     src/audio_playback.cpp
 )
+
+if(MSVC)
+    target_sources(MP4LosslessCut PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/app_icon.rc)
+endif()
 
 target_compile_features(MP4LosslessCut PRIVATE cxx_std_20)
 

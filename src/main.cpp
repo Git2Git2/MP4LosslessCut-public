@@ -1467,6 +1467,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 1;
 
     windowClass.lpfnWndProc = WindowProc;
+    windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    windowClass.hIconSm = windowClass.hIcon;
     windowClass.lpszClassName = kWindowClass;
     if (!RegisterClassExW(&windowClass))
         return 1;
