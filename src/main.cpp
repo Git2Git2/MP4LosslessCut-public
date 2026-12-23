@@ -112,35 +112,14 @@ namespace
     void SetStatusMessage(const wchar_t* message)
     {
         if (!g_statusLabel) return;
-        const wchar_t* const routineMessages[] = {
-            L"フレームを検索しています...",
-            L"選択したフレームで一時停止しています。",
-            L"映像と音声を再生しています。",
-            L"一時停止中",
-            L"映像を再生しています。",
-            L"指定位置で一時停止中",
-            L"指定位置から再生しています。",
-            L"再生が終了しました。",
-            L"MP4を解析しています...",
-            L"A地点を設定しました。",
-            L"B地点を設定しました。"
-        };
         if (!message || !*message) {
             SetWindowTextW(g_statusLabel, L"");
             ShowWindow(g_statusLabel, SW_HIDE);
             return;
         }
-        for (const wchar_t* routine : routineMessages) {
-            if (wcscmp(message, routine) == 0) {
-                SetWindowTextW(g_statusLabel, L"");
-                ShowWindow(g_statusLabel, SW_HIDE);
-                return;
-            }
-        }
         SetWindowTextW(g_statusLabel, message);
         ShowWindow(g_statusLabel, SW_SHOW);
     }
-
     HBRUSH g_backgroundBrush = nullptr;
     HWND g_repeatButton = nullptr;
     NavigationKind g_repeatKind = NavigationKind::NextFrame;
@@ -384,7 +363,6 @@ namespace
             SetStatusMessage( error.c_str());
             return;
         }
-        SetStatusMessage( L"フレームを検索しています...");
         UpdateBoundaryUi();
     }
 
@@ -419,7 +397,6 @@ namespace
             g_displayedFramePoint.seconds = owned->frame.seconds;
         }
         UpdateTimelineUi(owned->seconds);
-        SetStatusMessage( L"選択したフレームで一時停止しています。");
         UpdateBoundaryUi();
     }
 
@@ -431,7 +408,6 @@ namespace
             g_boundaryA = g_displayedFramePoint;
         else
             g_boundaryB = g_displayedFramePoint;
-        SetStatusMessage(isStartBoundary ? L"A地点を設定しました。" : L"B地点を設定しました。B地点のフレームは出力に含まれません。");
         UpdateBoundaryUi();
         if (g_boundaryA.valid && g_boundaryB.valid && !IsValidBoundaryInterval(g_boundaryA, g_boundaryB))
             SetStatusMessage(L"A地点はB地点より前に設定してください。");
@@ -442,12 +418,22 @@ namespace
         RECT client{};
         GetClientRect(window, &client);
         const int width = client.right - client.left;
-        const int margin = 12;
+        const int height = client.bottom - client.top;
+        constexpr int margin = 12;
+        constexpr int videoTop = 20;
+        constexpr int minimumVideoHeight = 120;
         const int contentWidth = std::max(100, width - margin * 2);
-        if (g_videoWindow) MoveWindow(g_videoWindow, margin, 20, contentWidth, 330, TRUE);
-        if (g_seekBar) MoveWindow(g_seekBar, margin, 360, contentWidth, 32, TRUE);
-        if (g_timeLabel) MoveWindow(g_timeLabel, margin, 395, contentWidth, 22, TRUE);
-        if (g_boundaryLabel) MoveWindow(g_boundaryLabel, margin, 418, contentWidth, 22, TRUE);
+
+        const int seekTop = std::max(videoTop + minimumVideoHeight, height - 178);
+        const int videoHeight = seekTop - videoTop - 10;
+        if (g_videoWindow)
+            MoveWindow(g_videoWindow, margin, videoTop, contentWidth, videoHeight, TRUE);
+        if (g_seekBar) MoveWindow(g_seekBar, margin, seekTop, contentWidth, 32, TRUE);
+        const int timeTop = seekTop + 35;
+        const int boundaryTop = timeTop + 23;
+        const int buttonY = boundaryTop + 32;
+        if (g_timeLabel) MoveWindow(g_timeLabel, margin, timeTop, contentWidth, 22, TRUE);
+        if (g_boundaryLabel) MoveWindow(g_boundaryLabel, margin, boundaryTop, contentWidth, 22, TRUE);
 
         const int widths[] = { 78, 78, 86, 86, 54, 68, 54, 78, 86 };
         constexpr int buttonCount = static_cast<int>(_countof(widths));
@@ -455,7 +441,6 @@ namespace
         int totalWidth = gap * (buttonCount - 1);
         for (int buttonWidth : widths) totalWidth += buttonWidth;
         int x = margin + (contentWidth - totalWidth) / 2;
-        constexpr int buttonY = 450;
         constexpr int buttonHeight = 30;
         const auto place = [&](HWND button, int buttonWidth) {
             if (button) MoveWindow(button, x, buttonY, buttonWidth, buttonHeight, TRUE);
@@ -470,7 +455,7 @@ namespace
         place(g_setBButton, widths[6]);
         place(g_lastFrameButton, widths[7]);
         place(g_saveButton, widths[8]);
-        if (g_statusLabel) MoveWindow(g_statusLabel, margin, 490, contentWidth, 24, TRUE);
+        if (g_statusLabel) MoveWindow(g_statusLabel, margin, buttonY + 40, contentWidth, 24, TRUE);
     }
 
     void StartLosslessSave(HWND window, const std::wstring& outputPath)
@@ -492,7 +477,6 @@ namespace
         DragAcceptFiles(window, FALSE);
         SetWindowTextW(g_saveButton, L"キャンセル");
         UpdateBoundaryUi();
-        SetStatusMessage(L"無劣化保存中です。保存ボタンでキャンセルできます。");
         const std::wstring inputPath = g_sourcePath;
         const BoundaryPoint startPoint = g_boundaryA;
         const BoundaryPoint endPoint = g_boundaryB;
@@ -557,7 +541,6 @@ namespace
         DragAcceptFiles(window, TRUE);
         SetWindowTextW(g_saveButton, L"保存");
         if (owned && owned->result.success)
-            SetStatusMessage(L"無劣化保存が完了しました。");
         else if (owned)
             SetStatusMessage(owned->result.error.empty()
                 ? L"保存に失敗しました。" : owned->result.error.c_str());
@@ -733,7 +716,6 @@ namespace
             if (StartPlaybackWorkers(GetParent(g_seekBar), owned->seconds, startError)) {
                 g_playbackActive = true;
                 SetWindowTextW(g_playButton, L"一時停止");
-                SetStatusMessage(L"指定位置から再生しています。");
             } else {
                 CancelPlaybackStartup(GetParent(g_seekBar));
                 g_audioPlayback.Stop();
@@ -744,7 +726,6 @@ namespace
             }
         } else {
             SetWindowTextW(g_playButton, wasPaused ? L"再開" : L"再生");
-            SetStatusMessage(wasPaused ? L"指定位置で一時停止中" : L"");
         }
         UpdateBoundaryUi();
     }
@@ -765,7 +746,6 @@ namespace
         UpdateBoundaryUi();
         DragAcceptFiles(window, FALSE);
         EnableWindow(g_saveButton, FALSE);
-        SetStatusMessage( L"MP4を解析しています...");
         SetWindowTextW(window,
             (L"無劣化 MP4 カット - " + FileNameOnly(path)).c_str());
 
@@ -896,14 +876,12 @@ namespace
             g_playbackActive = true;
             g_playbackPaused = false;
             SetWindowTextW(g_playButton, L"一時停止");
-            SetStatusMessage(L"映像と音声を再生しています。");
             UpdateTimelineUi(CurrentPlaybackPositionSeconds());
         } else {
             g_playback.TogglePause();
             g_audioPlayback.TogglePause();
             g_playbackPaused = !g_playbackPaused;
             SetWindowTextW(g_playButton, g_playbackPaused ? L"再開" : L"一時停止");
-            SetStatusMessage( g_playbackPaused ? L"一時停止中" : L"映像を再生しています。");
             UpdateTimelineUi(CurrentPlaybackPositionSeconds());
         }
     }
@@ -1274,7 +1252,6 @@ namespace
             g_audioPlayback.Stop();
             SetWindowTextW(g_playButton, L"再生");
             UpdateTimelineUi(finalSeconds);
-            SetStatusMessage( L"再生が終了しました。");
             return 0;
         }
         case WM_HSCROLL:
@@ -1386,7 +1363,6 @@ namespace
                 if (g_isSaving) {
                     g_cancelSave.store(true);
                     EnableWindow(g_saveButton, FALSE);
-                    SetStatusMessage(L"保存のキャンセル処理中です。");
                 } else SelectOutputPath(window);
                 return 0;
             }
