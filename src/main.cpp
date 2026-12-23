@@ -94,6 +94,8 @@ namespace
     HWND g_closeVideoButton = nullptr;
     HFONT g_playButtonFont = nullptr;
     double g_durationSeconds = 0.0;
+    std::int64_t g_lastDisplayedWhole = -1;
+    std::int64_t g_lastDisplayedTotal = -1;
     bool g_videoLoaded = false;
     BoundaryPoint g_boundaryA;
     BoundaryPoint g_boundaryB;
@@ -220,6 +222,14 @@ namespace
         return g_playback.PositionSeconds();
     }
 
+    void ResetTimeLabel()
+    {
+        g_lastDisplayedWhole = -1;
+        g_lastDisplayedTotal = -1;
+        if (g_timeLabel)
+            SetWindowTextW(g_timeLabel, L"00:00:00 / 00:00:00");
+    }
+
     void UpdateTimeLabel(double seconds)
     {
         if (g_durationSeconds <= 0.0)
@@ -228,9 +238,7 @@ namespace
         const auto whole = static_cast<std::int64_t>((std::clamp)(
             seconds, 0.0, g_durationSeconds));
         const auto total = static_cast<std::int64_t>(g_durationSeconds);
-        static std::int64_t lastDisplayedWhole = -1;
-        static std::int64_t lastDisplayedTotal = -1;
-        if (whole == lastDisplayedWhole && total == lastDisplayedTotal)
+        if (whole == g_lastDisplayedWhole && total == g_lastDisplayedTotal)
             return;
 
         wchar_t timeText[96]{};
@@ -243,8 +251,8 @@ namespace
             static_cast<long long>((total / 60) % 60),
             static_cast<long long>(total % 60));
         SetWindowTextW(g_timeLabel, timeText);
-        lastDisplayedWhole = whole;
-        lastDisplayedTotal = total;
+        g_lastDisplayedWhole = whole;
+        g_lastDisplayedTotal = total;
     }
 
     void UpdatePlaybackTimer(HWND window)
@@ -336,8 +344,7 @@ namespace
         g_displayedFramePoint = BoundaryPoint{};
         g_playback.SetPositionSeconds(0.0);
         g_videoRenderer.ReleaseFrameResources();
-        if (g_timeLabel)
-            SetWindowTextW(g_timeLabel, L"00:00:00 / 00:00:00");
+        ResetTimeLabel();
         if (window)
             SetWindowTextW(window, L"無劣化 MP4 カット");
         if (g_playButton)
@@ -435,6 +442,7 @@ namespace
             g_displayedFramePoint.timeBase = AVRational{ owned->frame.timeBaseNum, owned->frame.timeBaseDen };
             g_displayedFramePoint.seconds = owned->frame.seconds;
         }
+        SetStatusMessage(L"");
         UpdateTimelineUi(owned->seconds);
         UpdateBoundaryUi();
     }
@@ -448,8 +456,12 @@ namespace
         else
             g_boundaryB = g_displayedFramePoint;
         UpdateBoundaryUi();
-        if (g_boundaryA.valid && g_boundaryB.valid && !IsValidBoundaryInterval(g_boundaryA, g_boundaryB))
-            SetStatusMessage(L"A地点はB地点より前に設定してください。");
+        if (g_boundaryA.valid && g_boundaryB.valid) {
+            if (!IsValidBoundaryInterval(g_boundaryA, g_boundaryB))
+                SetStatusMessage(L"A地点はB地点より前に設定してください。");
+            else
+                SetStatusMessage(L"");
+        }
     }
 
     void UpdateLayout(HWND window)
@@ -586,6 +598,7 @@ namespace
         DragAcceptFiles(window, TRUE);
         SetWindowTextW(g_saveButton, L"保存");
         if (owned && owned->result.success) {
+            SetStatusMessage(L"");
             g_boundaryA = BoundaryPoint{};
             g_boundaryB = BoundaryPoint{};
         } else if (owned) {
@@ -649,6 +662,7 @@ namespace
             g_playbackStartGate.released.store(true);
             KillTimer(window, kPlaybackStartupTimerId);
             g_playbackStarting = false;
+            SetStatusMessage(L"");
         }
     }
 
@@ -771,6 +785,7 @@ namespace
         if (!g_seekPreviewPendingCommit)
             return;
 
+        SetStatusMessage(L"");
         const bool resumePlayback = g_seekResumePlayback;
         const bool wasPaused = g_seekWasPaused;
         g_seekPreviewPendingCommit = false;
@@ -1029,6 +1044,7 @@ namespace
         EnableWindow(g_playButton, FALSE);
         EnableWindow(g_seekBar, FALSE);
         g_durationSeconds = 0.0;
+        ResetTimeLabel();
         g_sourcePath = path.data();
         g_sourceIdentity = LosslessSourceIdentity{};
 

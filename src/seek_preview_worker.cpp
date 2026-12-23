@@ -593,6 +593,11 @@ void SeekPreviewWorker::Run(std::wstring path)
                 result->serial = serial;
                 result->seconds = pts == AV_NOPTS_VALUE ? targetSeconds :
                     static_cast<double>(lastFrameUs) / AV_TIME_BASE;
+                result->frame.pts = pts;
+                result->frame.timestampValid = pts != AV_NOPTS_VALUE;
+                result->frame.timeBaseNum = stream->time_base.num;
+                result->frame.timeBaseDen = stream->time_base.den;
+                result->frame.seconds = result->seconds;
                 SeekPreviewResult* raw = result.release();
                 if (!PostMessageW(notifyWindow_, message_, 0, reinterpret_cast<LPARAM>(raw)))
                     delete raw;
