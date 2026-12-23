@@ -786,6 +786,12 @@ namespace
         g_playbackPaused = false;
 
         if (resumePlayback) {
+            // The preview decoder is no longer needed once playback resumes.
+            StopSeekPreview(GetParent(g_seekBar));
+            // SetFrame has uploaded the preview pixels to D3D11; release the
+            // temporary CPU-side YUV buffers before starting playback workers.
+            owned->frame = VideoFrame{};
+
             std::wstring startError;
             if (StartPlaybackWorkers(GetParent(g_seekBar), owned->seconds, startError)) {
                 g_playbackActive = true;
