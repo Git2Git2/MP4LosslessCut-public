@@ -18,6 +18,12 @@ extern "C" {
 
 namespace
 {
+    int InterruptVideoIo(void* opaque) noexcept
+    {
+        const auto* stopping = static_cast<const std::atomic_bool*>(opaque);
+        return stopping && stopping->load() ? 1 : 0;
+    }
+
     std::string ToUtf8Path(const std::wstring& path)
     {
         const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
@@ -135,6 +141,8 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
 
     AVFormatContext* format = avformat_alloc_context();
     if (!format) return;
+    format->interrupt_callback.callback = InterruptVideoIo;
+    format->interrupt_callback.opaque = &stopping_;
     int result = avformat_open_input(&format, utf8Path.c_str(), nullptr, nullptr);
     if (result < 0) { avformat_free_context(format); return; }
     if (avformat_find_stream_info(format, nullptr) < 0) {
