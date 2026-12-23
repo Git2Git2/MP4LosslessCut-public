@@ -48,6 +48,7 @@ namespace
     constexpr int kPreviousKeyframeButtonId = 1008;
     constexpr int kNextKeyframeButtonId = 1009;
     constexpr int kLastFrameButtonId = 1010;
+    constexpr int kCloseVideoButtonId = 1011;
     constexpr UINT kLicenseInfoCommand = 0x1FF0;
     constexpr UINT_PTR kUiTimerId = 1;
     constexpr UINT_PTR kNavigationRepeatTimerId = 2;
@@ -90,6 +91,7 @@ namespace
     HWND g_previousKeyframeButton = nullptr;
     HWND g_nextKeyframeButton = nullptr;
     HWND g_lastFrameButton = nullptr;
+    HWND g_closeVideoButton = nullptr;
     HFONT g_playButtonFont = nullptr;
     double g_durationSeconds = 0.0;
     bool g_videoLoaded = false;
@@ -314,6 +316,8 @@ namespace
         if (g_nextKeyframeButton) EnableWindow(g_nextKeyframeButton, canNavigate);
         if (g_lastFrameButton) EnableWindow(g_lastFrameButton, canNavigate);
         if (g_seekBar && g_navigationActive) EnableWindow(g_seekBar, FALSE);
+        if (g_closeVideoButton)
+            EnableWindow(g_closeVideoButton, g_videoLoaded && !g_isLoading && !g_isSaving);
         if (g_saveButton)
             EnableWindow(g_saveButton, g_isSaving ||
                 (g_videoLoaded && !g_isLoading &&
@@ -331,7 +335,7 @@ namespace
         g_boundaryB = BoundaryPoint{};
         g_displayedFramePoint = BoundaryPoint{};
         g_playback.SetPositionSeconds(0.0);
-        g_videoRenderer.ClearFrame();
+        g_videoRenderer.ReleaseFrameResources();
         if (g_timeLabel)
             SetWindowTextW(g_timeLabel, L"00:00:00 / 00:00:00");
         if (window)
@@ -469,7 +473,7 @@ namespace
         if (g_timeLabel) MoveWindow(g_timeLabel, margin, timeTop, contentWidth, 22, TRUE);
         if (g_boundaryLabel) MoveWindow(g_boundaryLabel, margin, boundaryTop, contentWidth, 22, TRUE);
 
-        const int widths[] = { 78, 78, 86, 86, 54, 76, 54, 78, 86 };
+        const int widths[] = { 78, 78, 86, 86, 54, 76, 54, 78, 86, 86 };
         constexpr int buttonCount = static_cast<int>(_countof(widths));
         constexpr int gap = 4;
         int totalWidth = gap * (buttonCount - 1);
@@ -492,7 +496,8 @@ namespace
         place(g_playButton, widths[5], true);
         place(g_setBButton, widths[6]);
         place(g_lastFrameButton, widths[7]);
-        place(g_saveButton, widths[8]);
+        place(g_closeVideoButton, widths[8]);
+        place(g_saveButton, widths[9]);
         if (g_statusLabel) MoveWindow(g_statusLabel, margin, buttonY + 40, contentWidth, 24, TRUE);
     }
 
@@ -657,6 +662,30 @@ namespace
         while (PeekMessageW(&stale, window, kSeekPreviewFrameMessage,
             kSeekPreviewFrameMessage, PM_REMOVE))
             delete reinterpret_cast<SeekPreviewResult*>(stale.lParam);
+    }
+
+    void CloseLoadedVideo(HWND window)
+    {
+        if (!g_videoLoaded || g_isLoading || g_isSaving)
+            return;
+
+        StopNavigationRepeat(window);
+        StopSeekPreview(window);
+        CancelNavigation(window);
+        CancelPlaybackStartup(window);
+        g_playback.Stop();
+        g_audioPlayback.Stop();
+        DiscardQueuedPlaybackMessages(window);
+
+        g_playbackActive = false;
+        g_playbackPaused = false;
+        g_seekDragging = false;
+        g_seekCommitHandled = false;
+        UpdatePlaybackTimer(window);
+        SetWindowTextW(g_playButton, L"再生");
+        SetStatusMessage(L"");
+        ResetMediaState(window);
+        UpdateBoundaryUi();
     }
 
     void StartSeekPreview(HWND window)
@@ -1251,9 +1280,15 @@ namespace
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 532, 542, 120, 32, window,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(kLastFrameButtonId)), instance, nullptr);
+            g_closeVideoButton = CreateWindowExW(0, L"BUTTON", L"動画を閉じる",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                20, 584, 86, 30, window,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCloseVideoButtonId)),
+                instance, nullptr);
+            EnableWindow(g_closeVideoButton, FALSE);
             g_saveButton = CreateWindowExW(0, L"BUTTON", L"保存",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                20, 584, 176, 32, window,
+                20, 584, 86, 30, window,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSaveButtonId)),
                 instance, nullptr);
             EnableWindow(g_saveButton, FALSE);
@@ -1271,6 +1306,7 @@ namespace
                 g_playButtonFont = font;
             SendMessageW(g_statusLabel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             SendMessageW(g_saveButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+            SendMessageW(g_closeVideoButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             SendMessageW(g_playButton, WM_SETFONT,
                 reinterpret_cast<WPARAM>(g_playButtonFont), TRUE);
             SendMessageW(g_timeLabel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
@@ -1294,7 +1330,7 @@ namespace
         case WM_GETMINMAXINFO: {
             auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
             if (info) {
-                RECT minimum{ 0, 0, 724, 304 };
+                RECT minimum{ 0, 0, 846, 304 };
                 const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE));
                 const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE));
                 if (AdjustWindowRectEx(&minimum, style, FALSE, exStyle)) {
@@ -1425,6 +1461,10 @@ namespace
             }
             if (LOWORD(wParam) == kPlayButtonId && HIWORD(wParam) == BN_CLICKED) {
                 StartOrTogglePlayback(window);
+                return 0;
+            }
+            if (LOWORD(wParam) == kCloseVideoButtonId && HIWORD(wParam) == BN_CLICKED) {
+                CloseLoadedVideo(window);
                 return 0;
             }
             if (HIWORD(wParam) == BN_CLICKED) {

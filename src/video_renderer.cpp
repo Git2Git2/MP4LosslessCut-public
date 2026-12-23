@@ -372,6 +372,24 @@ void VideoRenderer::ClearFrame()
     Render();
 }
 
+void VideoRenderer::ReleaseFrameResources()
+{
+    if (!impl_->initialized) return;
+    if (impl_->context) {
+        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr };
+        impl_->context->PSSetShaderResources(0, 3, nullResources);
+    }
+    impl_->yView.Reset();
+    impl_->uView.Reset();
+    impl_->vView.Reset();
+    impl_->yTexture.Reset();
+    impl_->uTexture.Reset();
+    impl_->vTexture.Reset();
+    impl_->frameWidth = 0;
+    impl_->frameHeight = 0;
+    Render();
+}
+
 void VideoRenderer::Resize()
 {
     if (!impl_->initialized) return;

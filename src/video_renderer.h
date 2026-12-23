@@ -16,6 +16,7 @@ public:
     bool SetFrame(const VideoFrameView& frame, std::wstring& error);
     void Resize();
     void ClearFrame();
+    void ReleaseFrameResources();
     void Render();
 
 private:
