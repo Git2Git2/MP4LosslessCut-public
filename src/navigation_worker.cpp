@@ -227,12 +227,18 @@ void NavigationWorker::Run(std::wstring path, double currentSeconds,
                             const bool previousDirection =
                                 kind == NavigationKind::PreviousFrame ||
                                 kind == NavigationKind::PreviousKeyframe;
-                            // A seek exactly at a keyframe can land on the current
-                            // GOP's first frame. Move slightly earlier so previous
-                            // navigation can decode the preceding GOP as well.
-                            if (previousDirection &&
-                                targetTimestamp > std::numeric_limits<std::int64_t>::min() + 2)
-                                seekTimestamp = targetTimestamp - 2;
+                            // Start previous navigation two seconds before the target.
+                            // This gives long MP4 indexes with coarse/late seek points
+                            // enough preroll to decode frames preceding the target.
+                            // The normal path remains a single backward seek and scan.
+                            if (previousDirection) {
+                                const std::int64_t prerollTicks = std::max<std::int64_t>(
+                                    2, av_rescale_q(2, AVRational{ 1, 1 }, stream->time_base));
+                                seekTimestamp = targetTimestamp <
+                                    std::numeric_limits<std::int64_t>::min() + prerollTicks
+                                    ? std::numeric_limits<std::int64_t>::min()
+                                    : targetTimestamp - prerollTicks;
+                            }
                             if (!result->error.empty()) {
                                 // A required timestamp (notably stream duration for
                                 // last-frame navigation) was unavailable.

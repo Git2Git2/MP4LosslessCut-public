@@ -186,6 +186,17 @@ namespace
         return timescale > 0;
     }
 
+    bool ReadDurationValue(HANDLE file, std::uint64_t offset,
+        bool wide, std::uint64_t& value)
+    {
+        std::array<std::uint8_t, 8> bytes{};
+        const DWORD size = wide ? 8u : 4u;
+        if (!ReadAt(file, offset, bytes.data(), size))
+            return false;
+        value = wide ? ReadU64(bytes.data()) : ReadU32(bytes.data());
+        return true;
+    }
+
     bool ReadHandlerType(HANDLE file, const Box& media, std::array<char, 4>& type)
     {
         Box handler;
@@ -449,6 +460,121 @@ namespace
         }
         return true;
     }
+
+    bool VerifyPatchedFile(HANDLE file, std::uint32_t expectedMovieTimescale,
+        std::uint64_t targetDuration, std::wstring& error)
+    {
+        LARGE_INTEGER fileSize{};
+        if (!GetFileSizeEx(file, &fileSize) || fileSize.QuadPart <= 0) {
+            error = L"保存後のMP4サイズを取得できません。";
+            return false;
+        }
+        const std::uint64_t endOfFile = static_cast<std::uint64_t>(fileSize.QuadPart);
+        Box movie;
+        bool haveMovie = false;
+        for (std::uint64_t position = 0; position < endOfFile;) {
+            Box top;
+            if (!ReadBox(file, position, endOfFile, top)) {
+                error = L"保存後のMP4構造を再確認できません。";
+                return false;
+            }
+            if (IsType(top, "moov")) {
+                if (haveMovie) {
+                    error = L"保存後のMP4に複数のmoovボックスがあります。";
+                    return false;
+                }
+                movie = top;
+                haveMovie = true;
+            }
+            position = top.End();
+        }
+        if (!haveMovie) {
+            error = L"保存後のMP4にmoovボックスがありません。";
+            return false;
+        }
+
+        Box movieHeader;
+        std::uint32_t movieTimescale = 0;
+        std::uint64_t movieDurationOffset = 0, movieDuration = 0;
+        bool movieDurationWide = false;
+        if (!FindUniqueChild(file, movie, "mvhd", movieHeader) ||
+            !ReadMovieTimescale(file, movieHeader, movieTimescale,
+                movieDurationOffset, movieDurationWide) ||
+            movieTimescale != expectedMovieTimescale ||
+            !ReadDurationValue(file, movieDurationOffset,
+                movieDurationWide, movieDuration)) {
+            error = L"保存後のMP4全体の再生時間情報を確認できません。";
+            return false;
+        }
+
+        std::uint64_t maximumTrackDuration = 0;
+        unsigned int videoTracks = 0, audioTracks = 0;
+        for (std::uint64_t position = movie.Payload(); position < movie.End();) {
+            Box child;
+            if (!ReadBox(file, position, movie.End(), child)) {
+                error = L"保存後のMP4トラック構造を解析できません。";
+                return false;
+            }
+            position = child.End();
+            if (!IsType(child, "trak"))
+                continue;
+
+            Box trackHeader, media, editBox, editList;
+            std::array<char, 4> handler{};
+            std::uint64_t editDuration = 0, emptyDuration = 0;
+            std::uint64_t mediaDurationOffset = 0, trackDurationOffset = 0;
+            std::uint64_t trackDuration = 0, mediaDuration = 0;
+            bool mediaDurationWide = false, trackDurationWide = false;
+            if (!FindUniqueChild(file, child, "tkhd", trackHeader) ||
+                !FindUniqueChild(file, child, "mdia", media) ||
+                !FindUniqueChild(file, child, "edts", editBox) ||
+                !FindUniqueChild(file, editBox, "elst", editList) ||
+                !ReadHandlerType(file, media, handler) ||
+                !ReadEditList(file, editList, editDuration, emptyDuration,
+                    mediaDurationOffset, mediaDurationWide) ||
+                !ReadTrackDurationField(file, trackHeader,
+                    trackDurationOffset, trackDurationWide) ||
+                !ReadDurationValue(file, trackDurationOffset,
+                    trackDurationWide, trackDuration) ||
+                !ReadDurationValue(file, mediaDurationOffset,
+                    mediaDurationWide, mediaDuration)) {
+                error = L"保存後の映像・音声トラックの再生時間情報を確認できません。";
+                return false;
+            }
+
+            if (editDuration == 0 || emptyDuration >= editDuration ||
+                trackDuration != editDuration ||
+                mediaDuration != editDuration - emptyDuration) {
+                error = L"保存後のトラック再生時間と編集リストが一致しません。";
+                return false;
+            }
+
+            if (handler == std::array<char, 4>{ 'v', 'i', 'd', 'e' }) {
+                ++videoTracks;
+                if (editDuration != targetDuration) {
+                    error = L"保存後の映像再生時間がA/B区間と一致しません。";
+                    return false;
+                }
+            } else if (handler == std::array<char, 4>{ 's', 'o', 'u', 'n' }) {
+                ++audioTracks;
+                if (editDuration > targetDuration) {
+                    error = L"保存後の音声再生時間が映像区間を超えています。";
+                    return false;
+                }
+            } else {
+                error = L"保存後に想定外のMP4トラックが見つかりました。";
+                return false;
+            }
+            maximumTrackDuration = std::max(maximumTrackDuration, editDuration);
+        }
+
+        if (videoTracks != 1 || audioTracks > 1 ||
+            maximumTrackDuration != movieDuration) {
+            error = L"保存後のMP4全体と各トラックの再生時間が一致しません。";
+            return false;
+        }
+        return true;
+    }
 }
 
 bool PatchMp4PresentationDuration(
@@ -472,8 +598,11 @@ bool PatchMp4PresentationDuration(
         return false;
     }
 
-    const bool success = PatchFile(file, expectedMovieTimescale,
+    bool success = PatchFile(file, expectedMovieTimescale,
         targetDuration, error);
+    if (success)
+        success = VerifyPatchedFile(file, expectedMovieTimescale,
+            targetDuration, error);
     CloseHandle(file);
     return success;
 }

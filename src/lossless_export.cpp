@@ -419,13 +419,10 @@ bool ValidateExportedMp4(const std::string& path,
     const AVRational movieTimeBase{ 1, static_cast<int>(movieTimescale) };
     const std::int64_t expectedDurationUs =
         av_rescale_q(static_cast<std::int64_t>(targetDuration), movieTimeBase, AV_TIME_BASE_Q);
-    const std::int64_t durationToleranceUs =
-        std::max<std::int64_t>(1, av_rescale_q(1, movieTimeBase, AV_TIME_BASE_Q));
-    if (verified.context->duration == AV_NOPTS_VALUE ||
-        std::llabs(verified.context->duration - expectedDurationUs) > durationToleranceUs) {
-        error = L"保存後検証でMP4全体の再生時間がA/B区間と一致しません。";
-        return false;
-    }
+    // The MP4 mvhd/tkhd/elst values are checked directly by
+    // VerifyPatchedFile. AVFormatContext::duration is a demuxer-derived
+    // aggregate and can differ because of edit-list and packet-duration
+    // rounding, so it is not used as the sole exact-duration gate.
 
     AVStream* video = verified.context->streams[videoIndex];
     if (video->time_base.num <= 0 || video->time_base.den <= 0 ||
