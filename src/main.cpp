@@ -574,11 +574,15 @@ namespace
         g_cancelSave.store(false);
         DragAcceptFiles(window, TRUE);
         SetWindowTextW(g_saveButton, L"保存");
-        if (owned && !owned->result.success)
+        if (owned && owned->result.success) {
+            g_boundaryA = BoundaryPoint{};
+            g_boundaryB = BoundaryPoint{};
+        } else if (owned) {
             SetStatusMessage(owned->result.error.empty()
                 ? L"保存に失敗しました。" : owned->result.error.c_str());
-        else if (!owned)
+        } else {
             SetStatusMessage(L"保存結果を受け取れませんでした。");
+        }
         UpdateBoundaryUi();
     }
 
