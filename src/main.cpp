@@ -90,6 +90,7 @@ namespace
     HWND g_previousKeyframeButton = nullptr;
     HWND g_nextKeyframeButton = nullptr;
     HWND g_lastFrameButton = nullptr;
+    HFONT g_playButtonFont = nullptr;
     double g_durationSeconds = 0.0;
     bool g_videoLoaded = false;
     BoundaryPoint g_boundaryA;
@@ -468,15 +469,19 @@ namespace
         if (g_timeLabel) MoveWindow(g_timeLabel, margin, timeTop, contentWidth, 22, TRUE);
         if (g_boundaryLabel) MoveWindow(g_boundaryLabel, margin, boundaryTop, contentWidth, 22, TRUE);
 
-        const int widths[] = { 78, 78, 86, 86, 54, 68, 54, 78, 86 };
+        const int widths[] = { 78, 78, 86, 86, 54, 76, 54, 78, 86 };
         constexpr int buttonCount = static_cast<int>(_countof(widths));
         constexpr int gap = 4;
         int totalWidth = gap * (buttonCount - 1);
         for (int buttonWidth : widths) totalWidth += buttonWidth;
         int x = margin + (contentWidth - totalWidth) / 2;
         constexpr int buttonHeight = 30;
-        const auto place = [&](HWND button, int buttonWidth) {
-            if (button) MoveWindow(button, x, buttonY, buttonWidth, buttonHeight, TRUE);
+        const auto place = [&](HWND button, int buttonWidth, bool prominent = false) {
+            if (button) {
+                const int y = prominent ? buttonY - 3 : buttonY;
+                const int h = prominent ? buttonHeight + 6 : buttonHeight;
+                MoveWindow(button, x, y, buttonWidth, h, TRUE);
+            }
             x += buttonWidth + gap;
         };
         place(g_previousFrameButton, widths[0]);
@@ -484,7 +489,7 @@ namespace
         place(g_previousKeyframeButton, widths[2]);
         place(g_nextKeyframeButton, widths[3]);
         place(g_setAButton, widths[4]);
-        place(g_playButton, widths[5]);
+        place(g_playButton, widths[5], true);
         place(g_setBButton, widths[6]);
         place(g_lastFrameButton, widths[7]);
         place(g_saveButton, widths[8]);
@@ -1258,9 +1263,16 @@ namespace
             SetWindowSubclass(g_nextKeyframeButton, NavigationButtonSubclassProc, 14, static_cast<DWORD_PTR>(NavigationKind::NextKeyframe));
 
             HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+            g_playButtonFont = CreateFontW(
+                -18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Yu Gothic UI");
+            if (!g_playButtonFont)
+                g_playButtonFont = font;
             SendMessageW(g_statusLabel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             SendMessageW(g_saveButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-            SendMessageW(g_playButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+            SendMessageW(g_playButton, WM_SETFONT,
+                reinterpret_cast<WPARAM>(g_playButtonFont), TRUE);
             SendMessageW(g_timeLabel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             SendMessageW(g_boundaryLabel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             SendMessageW(g_setAButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
@@ -1442,19 +1454,37 @@ namespace
             if (item && item->CtlType == ODT_BUTTON) {
                 const bool disabled = (item->itemState & ODS_DISABLED) != 0;
                 const bool pressed = (item->itemState & ODS_SELECTED) != 0;
+                const bool playButton = item->hwndItem == g_playButton;
                 HBRUSH brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-                const COLORREF previousBrushColor = SetDCBrushColor(item->hDC,
-                    disabled ? RGB(35,35,35) : (pressed ? RGB(72,92,112) : RGB(52,58,64)));
+                const COLORREF background = playButton
+                    ? (disabled ? RGB(38,55,65) :
+                        (pressed ? RGB(35,130,180) : RGB(24,105,155)))
+                    : (disabled ? RGB(35,35,35) :
+                        (pressed ? RGB(72,92,112) : RGB(52,58,64)));
+                const COLORREF border = playButton
+                    ? (disabled ? RGB(75,90,100) :
+                        (pressed ? RGB(190,225,245) : RGB(155,205,235)))
+                    : (pressed ? RGB(125,155,185) : RGB(92,98,104));
+                const COLORREF previousBrushColor =
+                    SetDCBrushColor(item->hDC, background);
                 FillRect(item->hDC, &item->rcItem, brush);
-                SetDCBrushColor(item->hDC,
-                    pressed ? RGB(125,155,185) : RGB(92,98,104));
+                SetDCBrushColor(item->hDC, border);
                 FrameRect(item->hDC, &item->rcItem, brush);
                 SetDCBrushColor(item->hDC, previousBrushColor);
-                wchar_t caption[128]{}; GetWindowTextW(item->hwndItem, caption, _countof(caption));
+                wchar_t caption[128]{};
+                GetWindowTextW(item->hwndItem, caption, _countof(caption));
                 SetBkMode(item->hDC, TRANSPARENT);
-                SetTextColor(item->hDC, disabled ? RGB(125,125,125) : RGB(235,238,240));
-                RECT textRect = item->rcItem; InflateRect(&textRect, -4, -2);
-                DrawTextW(item->hDC, caption, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                SetTextColor(item->hDC, disabled ? RGB(125,125,125) :
+                    (playButton ? RGB(255,255,255) : RGB(235,238,240)));
+                HGDIOBJ previousFont = nullptr;
+                if (playButton && g_playButtonFont)
+                    previousFont = SelectObject(item->hDC, g_playButtonFont);
+                RECT textRect = item->rcItem;
+                InflateRect(&textRect, -4, -2);
+                DrawTextW(item->hDC, caption, -1, &textRect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                if (previousFont)
+                    SelectObject(item->hDC, previousFont);
             }
             return TRUE;
         }
@@ -1485,6 +1515,9 @@ namespace
                 g_probeThread.join();
             if (g_backgroundBrush)
                 DeleteObject(g_backgroundBrush);
+            if (g_playButtonFont &&
+                g_playButtonFont != GetStockObject(DEFAULT_GUI_FONT))
+                DeleteObject(g_playButtonFont);
             PostQuitMessage(0);
             return 0;
         }
