@@ -150,7 +150,8 @@ bool WritePacket(AVFormatContext* output, AVPacket* packet, AVStream* in,
 }
 bool DecodeVideoBoundary(AVFormatContext* format, AVStream* stream,
     std::int64_t presentationStart, std::int64_t presentationEnd,
-    bool verifyStart, const std::atomic_bool& cancelled, std::wstring& error) {
+    bool verifyStart, std::int64_t expectedLastFramePts,
+    const std::atomic_bool& cancelled, std::wstring& error) {
     const AVCodec* codec = avcodec_find_decoder(stream->codecpar->codec_id);
     if (!codec) {
         error = L"保存後検証で映像デコーダーを取得できません。";
@@ -323,13 +324,11 @@ bool DecodeVideoBoundary(AVFormatContext* format, AVStream* stream,
             return false;
         }
     }
-    if (!verifyStart && lastVisibleFramePts != AV_NOPTS_VALUE) {
-        const std::int64_t remaining = presentationEnd - lastVisibleFramePts;
-        if (remaining < 0 ||
-            av_rescale_q(remaining, stream->time_base, AV_TIME_BASE_Q) > AV_TIME_BASE / 2) {
-            error = L"保存後検証でB地点直前の映像フレームを確認できません。";
-            return false;
-        }
+    if (!verifyStart && (lastVisibleFramePts == AV_NOPTS_VALUE ||
+        expectedLastFramePts == AV_NOPTS_VALUE ||
+        lastVisibleFramePts != expectedLastFramePts)) {
+        error = L"保存後検証でB地点直前の最終映像フレームが元ファイルと一致しません。";
+        return false;
     }
     return true;
 }
@@ -338,6 +337,7 @@ bool ValidateExportedMp4(const std::string& path,
     const AVCodecParameters* sourceVideo, const AVCodecParameters* sourceAudio,
     const AVStream* sourceVideoStream, const AVStream* sourceAudioStream,
     std::uint32_t movieTimescale, std::uint64_t targetDuration,
+    std::int64_t expectedLastFrameOffset,
     const std::atomic_bool& cancelled, std::wstring& error) {
     InterruptState interrupt{ &cancelled };
     FormatOwner verified;
@@ -484,11 +484,18 @@ bool ValidateExportedMp4(const std::string& path,
         error = L"保存後検証はキャンセルされました。";
         return false;
     }
+    if (expectedLastFrameOffset == AV_NOPTS_VALUE ||
+        expectedLastFrameOffset < 0 ||
+        video->start_time > std::numeric_limits<std::int64_t>::max() - expectedLastFrameOffset) {
+        error = L"保存後検証で末尾映像フレームの期待時刻を確定できません。";
+        return false;
+    }
+    const std::int64_t expectedLastFramePts = video->start_time + expectedLastFrameOffset;
     if (!DecodeVideoBoundary(verified.context, video, video->start_time,
-        videoEnd, true, cancelled, error))
+        videoEnd, true, AV_NOPTS_VALUE, cancelled, error))
         return false;
     if (!DecodeVideoBoundary(verified.context, video, video->start_time,
-        videoEnd, false, cancelled, error))
+        videoEnd, false, expectedLastFramePts, cancelled, error))
         return false;
     return true;
 }
@@ -668,19 +675,18 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
     if (!packet.packet) { discard(); result.error = L"保存用パケットを確保できません。"; return result; }
     code = av_seek_frame(input.context, videoIndex, start.pts, AVSEEK_FLAG_BACKWARD);
     if (code < 0) { discard(); result.error = L"A地点へ移動できません: " + AvError(code); return result; }
-    if (inVideo->codecpar->video_delay < 0 || inVideo->codecpar->video_delay > 32) {
-        discard();
-        result.error = L"映像の並べ替え深度が対応範囲外です。安全のため保存を中止しました。";
-        return result;
-    }
-    const std::uint32_t videoReorderDepth =
-        static_cast<std::uint32_t>(inVideo->codecpar->video_delay);
+    // H.264/HEVC DPB reordering is bounded to 16 pictures.
+    // A presentation boundary can be displaced by at most 2*16-1
+    // packets in decode order. video_delay==0 is not proof of no reorder.
+    constexpr std::uint32_t kMaxPacketsAfterB = 31;
     std::int64_t lastDts[2] = { AV_NOPTS_VALUE, AV_NOPTS_VALUE };
     bool started = false;
     bool foundBFrame = false;
     bool videoEndClosed = false;
     bool bBoundarySeen = false;
     std::uint32_t packetsAfterB = 0;
+    std::int64_t sourceLastVisiblePts = AV_NOPTS_VALUE;
+    std::int64_t expectedLastFrameOffset = AV_NOPTS_VALUE;
     bool audioPassedEnd = audioIndex < 0;
     bool reachedEof = false;
     std::uint64_t videoPackets = 0, audioPackets = 0;
@@ -716,26 +722,21 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
 
             if (packet.packet->pts == end.pts)
                 foundBFrame = true;
+            if (av_compare_ts(packet.packet->pts, in->time_base, start.pts, start.timeBase) >= 0 &&
+                av_compare_ts(packet.packet->pts, in->time_base, end.pts, end.timeBase) < 0 &&
+                (sourceLastVisiblePts == AV_NOPTS_VALUE || packet.packet->pts > sourceLastVisiblePts))
+                sourceLastVisiblePts = packet.packet->pts;
 
             const bool atOrAfterB =
                 av_compare_ts(packet.packet->pts, in->time_base, end.pts, end.timeBase) >= 0;
             if (!bBoundarySeen && atOrAfterB) {
                 bBoundarySeen = true;
-                if (videoReorderDepth == 0) {
-                    if (!foundBFrame) {
-                        result.error = L"B地点と一致する映像フレームが見つかりません。B地点は変更せず保存を中止しました。";
-                        break;
-                    }
-                    videoEndClosed = true;
-                    av_packet_unref(packet.packet);
-                    continue;
-                }
                 packet.packet->flags |= AV_PKT_FLAG_DISCARD;
             } else if (bBoundarySeen) {
                 ++packetsAfterB;
                 if (atOrAfterB)
                     packet.packet->flags |= AV_PKT_FLAG_DISCARD;
-                if (packetsAfterB >= videoReorderDepth) {
+                if (packetsAfterB >= kMaxPacketsAfterB) {
                     videoEndClosed = true;
                     if (!foundBFrame) {
                         result.error = L"B地点と一致する映像フレームを並べ替え範囲内で確認できません。安全のため保存を中止しました。";
@@ -774,10 +775,28 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         result.error = L"A地点と一致する安全なIDRパケットがありません。A地点は変更せず保存を中止しました。";
     if (!result.cancelled && result.error.empty() && started && !foundBFrame)
         result.error = L"B地点と一致する映像フレームが見つかりません。B地点は変更せず保存を中止しました。";
+    if (!result.cancelled && result.error.empty() && sourceLastVisiblePts == AV_NOPTS_VALUE)
+        result.error = L"B地点直前の映像フレームを特定できませんでした。保存を中止しました。";
     if (!result.cancelled && result.error.empty() && started && !videoEndClosed && !reachedEof)
         result.error = L"B地点以降の映像依存関係を確定できませんでした。保存を中止しました。";
     if (!result.cancelled && result.error.empty() && (!started || !videoPackets))
         result.error = L"保存対象の映像パケットがありません。";
+    if (!result.cancelled && result.error.empty()) {
+        AVStream* outputVideo = output.context->streams[outIndex[0]];
+        if (!outputVideo || outputVideo->time_base.num <= 0 || outputVideo->time_base.den <= 0) {
+            result.error = L"出力映像の時間単位を確認できません。";
+        } else {
+            const std::int64_t convertedLastPts =
+                av_rescale_q(sourceLastVisiblePts, inVideo->time_base, outputVideo->time_base);
+            if (convertedLastPts == AV_NOPTS_VALUE ||
+                (startShift[0] > 0 && convertedLastPts < std::numeric_limits<std::int64_t>::min() + startShift[0]) ||
+                (startShift[0] < 0 && convertedLastPts > std::numeric_limits<std::int64_t>::max() + startShift[0])) {
+                result.error = L"末尾映像フレームの時刻を出力時間単位へ変換できません。";
+            } else {
+                expectedLastFrameOffset = convertedLastPts - startShift[0];
+            }
+        }
+    }
     if (!result.cancelled && result.error.empty() && audioIndex >= 0 && !audioPackets)
         result.error = L"保存対象の音声パケットがありません。";
     if (!result.cancelled && result.error.empty()) {
@@ -807,7 +826,8 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
             audioIndex >= 0 ? input.context->streams[audioIndex]->codecpar : nullptr,
             inVideo, audioIndex >= 0 ? input.context->streams[audioIndex] : nullptr,
             static_cast<std::uint32_t>(movieTimescale),
-            static_cast<std::uint64_t>(targetDuration), cancelled, validationError)) {
+            static_cast<std::uint64_t>(targetDuration), expectedLastFrameOffset,
+            cancelled, validationError)) {
             if (cancelled.load()) result.cancelled = true;
             else result.error = validationError.empty()
                 ? L"保存後検証に失敗しました。" : validationError;
