@@ -29,6 +29,7 @@ extern "C"
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -319,6 +320,26 @@ namespace
         if (g_playButton) EnableWindow(g_playButton, g_videoLoaded && !g_isSaving && !g_isLoading);
     }
 
+    void ResetMediaState(HWND window)
+    {
+        g_sourcePath.clear();
+        g_sourceIdentity = LosslessSourceIdentity{};
+        g_durationSeconds = 0.0;
+        g_videoLoaded = false;
+        g_boundaryA = BoundaryPoint{};
+        g_boundaryB = BoundaryPoint{};
+        g_displayedFramePoint = BoundaryPoint{};
+        g_playback.SetPositionSeconds(0.0);
+        g_videoRenderer.ClearFrame();
+        if (g_timeLabel)
+            SetWindowTextW(g_timeLabel, L"00:00:00 / 00:00:00");
+        if (window)
+            SetWindowTextW(window, L"無劣化 MP4 カット");
+        if (g_playButton)
+            SetWindowTextW(g_playButton, L"再生");
+        UpdateBoundaryUi();
+    }
+
     void CancelNavigation(HWND window = nullptr)
     {
         ++g_navigationGeneration;
@@ -436,7 +457,7 @@ namespace
         constexpr int minimumVideoHeight = 120;
         const int contentWidth = std::max(100, width - margin * 2);
 
-        const int seekTop = std::max(videoTop + minimumVideoHeight, height - 178);
+        const int seekTop = std::max(videoTop + minimumVideoHeight + 10, height - 178);
         const int videoHeight = seekTop - videoTop - 10;
         if (g_videoWindow)
             MoveWindow(g_videoWindow, margin, videoTop, contentWidth, videoHeight, TRUE);
@@ -764,33 +785,47 @@ namespace
         SetWindowTextW(window,
             (L"無劣化 MP4 カット - " + FileNameOnly(path)).c_str());
 
-        g_probeThread = std::thread([window, path]()
-        {
-            auto result = std::make_unique<ProbeResult>();
-            try {
-                result->success = ProbeMp4File(
-                    path, g_cancelProbe, result->error, result->firstFrame,
-                    result->durationSeconds);
-            }
-            catch (const std::exception&) {
-                result->success = false;
-                result->error = L"解析中にメモリ確保または内部処理の例外が発生しました。診断ログを確認してください。";
-                WriteDiagnostic(L"Probe worker caught std::exception");
-            }
-            catch (...) {
-                result->success = false;
-                result->error = L"解析中に予期しない内部例外が発生しました。診断ログを確認してください。";
-                WriteDiagnostic(L"Probe worker caught unknown C++ exception");
-            }
-            if (!result->success) WriteDiagnostic(L"Probe worker completed with error");
-
+        try {
+            g_probeThread = std::thread([window, path]()
             {
-                std::lock_guard<std::mutex> lock(g_probeMutex);
-                g_probeResult = std::move(result);
-            }
+                std::unique_ptr<ProbeResult> result;
+                try {
+                    result = std::make_unique<ProbeResult>();
+                    result->success = ProbeMp4File(
+                        path, g_cancelProbe, result->error, result->firstFrame,
+                        result->durationSeconds);
+                }
+                catch (const std::exception&) {
+                    if (result) {
+                        result->success = false;
+                        result->error = L"解析中にメモリ確保または内部処理の例外が発生しました。診断ログを確認してください。";
+                    }
+                    WriteDiagnostic(L"Probe worker caught std::exception");
+                }
+                catch (...) {
+                    if (result) {
+                        result->success = false;
+                        result->error = L"解析中に予期しない内部例外が発生しました。診断ログを確認してください。";
+                    }
+                    WriteDiagnostic(L"Probe worker caught unknown C++ exception");
+                }
+                if (!result || !result->success)
+                    WriteDiagnostic(L"Probe worker completed with error");
 
-            PostMessageW(window, kProbeCompletedMessage, 0, 0);
-        });
+                {
+                    std::lock_guard<std::mutex> lock(g_probeMutex);
+                    g_probeResult = std::move(result);
+                }
+
+                PostMessageW(window, kProbeCompletedMessage, 0, 0);
+            });
+        }
+        catch (...) {
+            g_isLoading = false;
+            DragAcceptFiles(window, TRUE);
+            ResetMediaState(window);
+            SetStatusMessage(L"解析処理を開始できませんでした。");
+        }
     }
 
     void HandleProbeCompleted(HWND window)
@@ -808,16 +843,18 @@ namespace
             result = std::move(g_probeResult);
         }
 
-        if (!result)
+        if (!result) {
+            ResetMediaState(window);
+            SetStatusMessage(L"解析結果を受け取れませんでした。");
             return;
+        }
 
         if (result->success)
         {
             std::wstring renderError;
             if (!g_videoRenderer.SetFrame(result->firstFrame, renderError)) {
+                ResetMediaState(window);
                 SetStatusMessage(renderError.c_str());
-                g_videoLoaded = false;
-                UpdateBoundaryUi();
                 return;
             }
             SetStatusMessage(L"");
@@ -836,11 +873,10 @@ namespace
         }
         else
         {
-            SetStatusMessage( result->error.c_str());
-            g_sourcePath.clear();
-            g_videoLoaded = false;
-            UpdateBoundaryUi();
-            EnableWindow(g_playButton, FALSE);
+            const std::wstring error = result->error.empty()
+                ? L"MP4の解析に失敗しました。" : result->error;
+            ResetMediaState(window);
+            SetStatusMessage(error.c_str());
         }
     }
 
@@ -908,17 +944,17 @@ namespace
         if (g_isLoading || g_isSaving)
         {
             DragFinish(drop);
-            MessageBoxW(window, g_isSaving ? L"保存中は新しいファイルを読み込めません。" : L"現在のMP4を解析中です。完了後にもう一度ドロップしてください。",
-                L"MP4LosslessCut", MB_OK | MB_ICONINFORMATION);
+            SetStatusMessage(g_isSaving
+                ? L"保存中は新しいファイルを読み込めません。"
+                : L"現在のMP4を解析中です。完了後にもう一度ドロップしてください。");
             return;
         }
 
         const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
         if (count != 1)
         {
-            MessageBoxW(window, L"一度に読み込めるファイルは MP4 1 個です。",
-                L"MP4LosslessCut", MB_OK | MB_ICONWARNING);
             DragFinish(drop);
+            SetStatusMessage(L"一度に読み込めるファイルは MP4 1 個です。");
             return;
         }
 
@@ -928,8 +964,11 @@ namespace
         DragFinish(drop);
 
         CancelNavigation(nullptr);
+        g_videoRenderer.ClearFrame();
+        SetStatusMessage(L"");
         g_boundaryA = BoundaryPoint{};
         g_boundaryB = BoundaryPoint{};
+        g_displayedFramePoint = BoundaryPoint{};
         g_videoLoaded = false;
         UpdateBoundaryUi();
 
@@ -950,20 +989,14 @@ namespace
 
         if (!HasMp4Extension(g_sourcePath))
         {
-            g_sourcePath.clear();
-            SetStatusMessage( L"");
-            SetWindowTextW(window, L"無劣化 MP4 カット");
-            UpdateBoundaryUi();
-            MessageBoxW(window, L"対応している入力形式は MP4 のみです。",
-                L"MP4LosslessCut", MB_OK | MB_ICONWARNING);
+            ResetMediaState(window);
+            SetStatusMessage(L"対応している入力形式は MP4 のみです。");
             return;
         }
 
         if (!CaptureLosslessSourceIdentity(g_sourcePath, g_sourceIdentity)) {
-            g_sourcePath.clear();
+            ResetMediaState(window);
             SetStatusMessage(L"元ファイルの識別情報を取得できません。");
-            SetWindowTextW(window, L"無劣化 MP4 カット");
-            UpdateBoundaryUi();
             return;
         }
         StartProbe(window, g_sourcePath);
@@ -1240,6 +1273,19 @@ namespace
                 SetStatusMessage( rendererError.empty() ? L"映像表示領域を作成できません。" : rendererError.c_str());
 
             DragAcceptFiles(window, TRUE);
+            return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
+            if (info) {
+                RECT minimum{ 0, 0, 724, 304 };
+                const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE));
+                const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE));
+                if (AdjustWindowRectEx(&minimum, style, FALSE, exStyle)) {
+                    info->ptMinTrackSize.x = minimum.right - minimum.left;
+                    info->ptMinTrackSize.y = minimum.bottom - minimum.top;
+                }
+            }
             return 0;
         }
         case WM_SIZE:

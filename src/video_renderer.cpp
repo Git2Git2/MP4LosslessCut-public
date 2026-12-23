@@ -365,6 +365,13 @@ bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
     return true;
 }
 
+void VideoRenderer::ClearFrame()
+{
+    impl_->frameWidth = 0;
+    impl_->frameHeight = 0;
+    Render();
+}
+
 void VideoRenderer::Resize()
 {
     if (!impl_->initialized) return;
