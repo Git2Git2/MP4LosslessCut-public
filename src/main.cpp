@@ -839,7 +839,6 @@ namespace
         g_boundaryA = BoundaryPoint{};
         g_boundaryB = BoundaryPoint{};
         g_displayedFramePoint = BoundaryPoint{};
-        StopSeekPreview(window);
         g_seekDragging = false;
         if (g_probeThread.joinable())
             g_probeThread.join();
@@ -1031,6 +1030,11 @@ namespace
         DragQueryFileW(drop, 0, path.data(), static_cast<UINT>(path.size()));
         DragFinish(drop);
 
+        // Release the previous file's preview decoder even if the new drop
+        // is rejected before StartProbe() can run.
+        StopSeekPreview(window);
+        g_seekDragging = false;
+        g_seekCommitHandled = false;
         CancelNavigation(nullptr);
         g_videoRenderer.ClearFrame();
         SetStatusMessage(L"");
