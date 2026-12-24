@@ -34,13 +34,56 @@ jobs:
           $portfile = Join-Path $env:VCPKG_ROOT "ports/ffmpeg/portfile.cmake"
           $portText = [System.IO.File]::ReadAllText($portfile)
           $needle = 'message(STATUS "Building Options: ${OPTIONS}")'
-          if ($portText.Contains("--disable-encoders")) { throw "FFmpeg encoder-disable option was already applied unexpectedly." }
+          if ($portText.Contains("--disable-decoders")) { throw "The FFmpeg component whitelist was already applied unexpectedly." }
           if (-not $portText.Contains($needle)) { throw "The pinned FFmpeg port does not contain the final configure-options anchor." }
-          $replacement = '# This application only decodes; keep FFmpeg encoders out of the build.' + [Environment]::NewLine + 'string(APPEND OPTIONS " --disable-encoders")' + [Environment]::NewLine + $needle
+          if (-not $portText.Contains("--enable-mediafoundation")) { throw "The pinned FFmpeg port no longer contains the expected Media Foundation option." }
+          $replacement = @'
+          # Keep only the FFmpeg components used by this MP4 editor.
+          # The vcpkg Windows port enables Media Foundation, but this application
+          # uses D3D11VA for preview and WASAPI for audio output instead.
+          string(REPLACE " --enable-mediafoundation" "" OPTIONS "${OPTIONS}")
+          string(APPEND OPTIONS " --disable-encoders --disable-decoders --enable-decoder=h264 --enable-decoder=hevc --enable-decoder=aac --enable-decoder=ac3 --enable-decoder=eac3")
+          string(APPEND OPTIONS " --disable-hwaccels --enable-hwaccel=h264_d3d11va2 --enable-hwaccel=hevc_d3d11va2 --disable-d3d12va --disable-dxva2")
+          string(APPEND OPTIONS " --disable-parsers --enable-parser=h264 --enable-parser=hevc --enable-parser=ac3")
+          string(APPEND OPTIONS " --disable-bsfs --enable-bsf=h264_mp4toannexb --enable-bsf=hevc_mp4toannexb --enable-bsf=aac_adtstoasc --enable-bsf=vp9_superframe")
+          string(APPEND OPTIONS " --disable-demuxers --enable-demuxer=mov --disable-muxers --enable-muxer=mp4")
+          string(APPEND OPTIONS " --disable-protocols --enable-protocol=file")
+          '@ + [Environment]::NewLine + $needle
           $portText = $portText.Replace($needle, $replacement)
           [System.IO.File]::WriteAllText($portfile, $portText, [System.Text.UTF8Encoding]::new($false))
-          if (-not [System.IO.File]::ReadAllText($portfile).Contains('string(APPEND OPTIONS " --disable-encoders")')) {
-            throw "FFmpeg encoder-disable option was not written to the final port options."
+          $patchedPortText = [System.IO.File]::ReadAllText($portfile)
+          $requiredOptions = @(
+            '--disable-encoders',
+            '--disable-decoders',
+            '--enable-decoder=h264',
+            '--enable-decoder=hevc',
+            '--enable-decoder=aac',
+            '--enable-decoder=ac3',
+            '--enable-decoder=eac3',
+            '--disable-hwaccels',
+            '--enable-hwaccel=h264_d3d11va2',
+            '--enable-hwaccel=hevc_d3d11va2',
+            '--disable-parsers',
+            '--enable-parser=h264',
+            '--enable-parser=hevc',
+            '--enable-parser=ac3',
+            '--disable-bsfs',
+            '--enable-bsf=h264_mp4toannexb',
+            '--enable-bsf=hevc_mp4toannexb',
+            '--enable-bsf=aac_adtstoasc',
+            '--enable-bsf=vp9_superframe',
+            '--disable-demuxers',
+            '--enable-demuxer=mov',
+            '--disable-muxers',
+            '--enable-muxer=mp4',
+            '--disable-protocols',
+            '--enable-protocol=file'
+          )
+          foreach ($option in $requiredOptions) {
+            if (-not $patchedPortText.Contains($option)) { throw "FFmpeg build option was not written: $option" }
+          }
+          if (-not $patchedPortText.Contains('string(REPLACE " --enable-mediafoundation" "" OPTIONS "${OPTIONS}")')) {
+            throw "The unused Media Foundation feature was not removed from the final configure options."
           }
 
       - name: Configure CMake
@@ -123,6 +166,14 @@ jobs:
           FFmpeg=9.1
           FFmpegFeatures=avcodec,avformat,swresample
           FFmpegEncoders=Disabled
+          FFmpegDecoders=h264,hevc,aac,ac3,eac3
+          FFmpegHardwareAcceleration=h264_d3d11va2,hevc_d3d11va2
+          FFmpegParsers=h264,hevc,ac3
+          FFmpegBitstreamFilters=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,vp9_superframe
+          FFmpegDemuxers=mov
+          FFmpegMuxers=mp4
+          FFmpegProtocols=file
+          FFmpegMediaFoundation=Disabled
           FFmpegTriplet=x64-windows-staticcrt
           VcpkgBaseline=383f2d8161f32597e5f61ee3685283cefd5d48cd
           "@ | Set-Content -Path "dist/build-info.txt" -Encoding utf8
@@ -132,8 +183,7 @@ jobs:
           FFmpeg project: https://ffmpeg.org/
           The FFmpeg libraries are dynamically linked DLLs and may be replaced independently.
           FFmpeg n9.1 corresponding source: https://github.com/FFmpeg/FFmpeg/tree/n9.1
-          This project disables FFmpeg encoders through patches/ffmpeg-disable-encoders.patch.
-          The application links to FFmpeg DLLs dynamically; the FFmpeg libraries can be replaced independently.
+          This project disables FFmpeg encoders and limits enabled FFmpeg components to the MP4 editing, H.264/HEVC preview, and AAC/AC-3/E-AC-3 audio paths used by the application.
           FFmpeg license text and source are available from the upstream FFmpeg repository.
           "@ | Set-Content -LiteralPath "dist/THIRD-PARTY-NOTICES.txt" -Encoding utf8
 
@@ -168,4 +218,3 @@ jobs:
           path: dist/MP4LosslessCut-windows-x64.zip
           if-no-files-found: error
           retention-days: 1
-
