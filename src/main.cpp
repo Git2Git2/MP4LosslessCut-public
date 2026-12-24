@@ -93,6 +93,7 @@ namespace
     HWND g_lastFrameButton = nullptr;
     HWND g_closeVideoButton = nullptr;
     HFONT g_playButtonFont = nullptr;
+    HFONT g_keyframeButtonFont = nullptr;
     double g_durationSeconds = 0.0;
     std::int64_t g_lastDisplayedWhole = -1;
     std::int64_t g_lastDisplayedTotal = -1;
@@ -489,25 +490,29 @@ namespace
         if (g_timeLabel) MoveWindow(g_timeLabel, margin, timeTop, contentWidth, 22, TRUE);
         if (g_boundaryLabel) MoveWindow(g_boundaryLabel, margin, boundaryTop, contentWidth, 22, TRUE);
 
-        const int widths[] = { 78, 78, 86, 86, 54, 76, 54, 78, 86, 86 };
+        const int widths[] = { 78, 78, 92, 92, 54, 76, 54, 78, 86, 86 };
         constexpr int buttonCount = static_cast<int>(_countof(widths));
         constexpr int gap = 4;
-        int totalWidth = gap * (buttonCount - 1);
+        constexpr int keyframeOuterGap = 4;
+        int totalWidth = gap * (buttonCount - 1) + keyframeOuterGap * 2;
         for (int buttonWidth : widths) totalWidth += buttonWidth;
         int x = margin + (contentWidth - totalWidth) / 2;
         constexpr int buttonHeight = 30;
-        const auto place = [&](HWND button, int buttonWidth, bool prominent = false) {
+        const auto place = [&](HWND button, int buttonWidth,
+            bool prominent = false, bool keyframe = false) {
             if (button) {
-                const int y = prominent ? buttonY - 3 : buttonY;
-                const int h = prominent ? buttonHeight + 6 : buttonHeight;
+                const int y = prominent ? buttonY - 3 : (keyframe ? buttonY - 1 : buttonY);
+                const int h = prominent ? buttonHeight + 6 : (keyframe ? buttonHeight + 2 : buttonHeight);
                 MoveWindow(button, x, y, buttonWidth, h, TRUE);
             }
             x += buttonWidth + gap;
         };
         place(g_previousFrameButton, widths[0]);
         place(g_nextFrameButton, widths[1]);
-        place(g_previousKeyframeButton, widths[2]);
-        place(g_nextKeyframeButton, widths[3]);
+        x += keyframeOuterGap;
+        place(g_previousKeyframeButton, widths[2], false, true);
+        place(g_nextKeyframeButton, widths[3], false, true);
+        x += keyframeOuterGap;
         place(g_setAButton, widths[4]);
         place(g_playButton, widths[5], true);
         place(g_setBButton, widths[6]);
@@ -1330,6 +1335,12 @@ namespace
                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Yu Gothic UI");
             if (!g_playButtonFont)
                 g_playButtonFont = font;
+            g_keyframeButtonFont = CreateFontW(
+                -12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Yu Gothic UI");
+            if (!g_keyframeButtonFont)
+                g_keyframeButtonFont = font;
             SendMessageW(g_statusLabel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             SendMessageW(g_saveButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             SendMessageW(g_closeVideoButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
@@ -1341,8 +1352,10 @@ namespace
             SendMessageW(g_setBButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             SendMessageW(g_previousFrameButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             SendMessageW(g_nextFrameButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-            SendMessageW(g_previousKeyframeButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-            SendMessageW(g_nextKeyframeButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+            SendMessageW(g_previousKeyframeButton, WM_SETFONT,
+                reinterpret_cast<WPARAM>(g_keyframeButtonFont), TRUE);
+            SendMessageW(g_nextKeyframeButton, WM_SETFONT,
+                reinterpret_cast<WPARAM>(g_keyframeButtonFont), TRUE);
             SendMessageW(g_lastFrameButton, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             UpdateBoundaryUi();
 
@@ -1356,7 +1369,7 @@ namespace
         case WM_GETMINMAXINFO: {
             auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
             if (info) {
-                RECT minimum{ 0, 0, 846, 304 };
+                RECT minimum{ 0, 0, 858, 304 };
                 const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE));
                 const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE));
                 if (AdjustWindowRectEx(&minimum, style, FALSE, exStyle)) {
@@ -1521,16 +1534,25 @@ namespace
                 const bool disabled = (item->itemState & ODS_DISABLED) != 0;
                 const bool pressed = (item->itemState & ODS_SELECTED) != 0;
                 const bool playButton = item->hwndItem == g_playButton;
+                const bool keyframeButton =
+                    item->hwndItem == g_previousKeyframeButton ||
+                    item->hwndItem == g_nextKeyframeButton;
                 HBRUSH brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
                 const COLORREF background = playButton
                     ? (disabled ? RGB(38,55,65) :
                         (pressed ? RGB(35,130,180) : RGB(24,105,155)))
-                    : (disabled ? RGB(35,35,35) :
-                        (pressed ? RGB(72,92,112) : RGB(52,58,64)));
+                    : keyframeButton
+                        ? (disabled ? RGB(36,45,51) :
+                            (pressed ? RGB(55,105,130) : RGB(43,82,104)))
+                        : (disabled ? RGB(35,35,35) :
+                            (pressed ? RGB(72,92,112) : RGB(52,58,64)));
                 const COLORREF border = playButton
                     ? (disabled ? RGB(75,90,100) :
                         (pressed ? RGB(190,225,245) : RGB(155,205,235)))
-                    : (pressed ? RGB(125,155,185) : RGB(92,98,104));
+                    : keyframeButton
+                        ? (disabled ? RGB(70,82,89) :
+                            (pressed ? RGB(155,192,208) : RGB(112,151,168)))
+                        : (pressed ? RGB(125,155,185) : RGB(92,98,104));
                 const COLORREF previousBrushColor =
                     SetDCBrushColor(item->hDC, background);
                 FillRect(item->hDC, &item->rcItem, brush);
@@ -1541,10 +1563,12 @@ namespace
                 GetWindowTextW(item->hwndItem, caption, _countof(caption));
                 SetBkMode(item->hDC, TRANSPARENT);
                 SetTextColor(item->hDC, disabled ? RGB(125,125,125) :
-                    (playButton ? RGB(255,255,255) : RGB(235,238,240)));
+                    ((playButton || keyframeButton) ? RGB(255,255,255) : RGB(235,238,240)));
                 HGDIOBJ previousFont = nullptr;
                 if (playButton && g_playButtonFont)
                     previousFont = SelectObject(item->hDC, g_playButtonFont);
+                else if (keyframeButton && g_keyframeButtonFont)
+                    previousFont = SelectObject(item->hDC, g_keyframeButtonFont);
                 RECT textRect = item->rcItem;
                 InflateRect(&textRect, -4, -2);
                 DrawTextW(item->hDC, caption, -1, &textRect,
@@ -1584,6 +1608,9 @@ namespace
             if (g_playButtonFont &&
                 g_playButtonFont != GetStockObject(DEFAULT_GUI_FONT))
                 DeleteObject(g_playButtonFont);
+            if (g_keyframeButtonFont &&
+                g_keyframeButtonFont != GetStockObject(DEFAULT_GUI_FONT))
+                DeleteObject(g_keyframeButtonFont);
             PostQuitMessage(0);
             return 0;
         }
@@ -1625,7 +1652,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     HWND window = CreateWindowExW(
         0, kWindowClass, L"無劣化 MP4 カット",
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 780, 600,
+        CW_USEDEFAULT, CW_USEDEFAULT, 900, 600,
         nullptr, nullptr, instance, nullptr);
 
     if (!window)
