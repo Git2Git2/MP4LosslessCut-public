@@ -48,7 +48,8 @@ jobs:
           string(APPEND OPTIONS " --disable-bsfs --enable-bsf=h264_mp4toannexb --enable-bsf=hevc_mp4toannexb --enable-bsf=aac_adtstoasc --enable-bsf=vp9_superframe")
           string(APPEND OPTIONS " --disable-demuxers --enable-demuxer=mov --disable-muxers --enable-muxer=mp4")
           string(APPEND OPTIONS " --disable-protocols --enable-protocol=file")
-          '@ + [Environment]::NewLine + $needle
+          '@
+          $replacement += [Environment]::NewLine + $needle
           $portText = $portText.Replace($needle, $replacement)
           [System.IO.File]::WriteAllText($portfile, $portText, [System.Text.UTF8Encoding]::new($false))
           $patchedPortText = [System.IO.File]::ReadAllText($portfile)
