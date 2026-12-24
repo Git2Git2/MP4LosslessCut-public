@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -13,6 +14,7 @@ struct NavigationResult
 {
     std::uint64_t generation = 0;
     bool success = false;
+    bool internalError = false;
     double seconds = 0.0;
     VideoFrame frame;
     std::wstring error;
@@ -32,8 +34,9 @@ public:
         std::uint64_t generation, std::wstring& error);
 
 private:
-    void Run(std::wstring path, double currentSeconds, NavigationKind kind,
-        HWND notifyWindow, UINT completedMessage, std::uint64_t generation);
+    void Run(std::unique_ptr<NavigationResult> result, std::wstring path,
+        double currentSeconds, NavigationKind kind, HWND notifyWindow,
+        UINT completedMessage, std::uint64_t generation);
     std::thread worker_;
     std::atomic_bool cancelled_{ false };
 };

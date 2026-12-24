@@ -21,6 +21,7 @@ extern "C" {
 #include <cstring>
 #include <limits>
 #include <new>
+#include <utility>
 
 namespace
 {
@@ -132,24 +133,43 @@ bool NavigationWorker::Start(const std::wstring& path, double currentSeconds,
     std::uint64_t generation, std::wstring& error)
 {
     CancelAndJoin();
+    error.clear();
+    const auto setStartError = [&error](const wchar_t* message) noexcept {
+        try {
+            error = message;
+        } catch (...) {
+        }
+    };
+
+    std::unique_ptr<NavigationResult> result;
+    try {
+        result.reset(new (std::nothrow) NavigationResult());
+    } catch (...) {
+        setStartError(L"フレーム移動用のメモリを確保できませんでした。");
+        return false;
+    }
+    if (!result) {
+        setStartError(L"フレーム移動用のメモリを確保できませんでした。");
+        return false;
+    }
+
+    result->generation = generation;
     cancelled_.store(false);
     try {
-        worker_ = std::thread(&NavigationWorker::Run, this, path, currentSeconds,
-            kind, notifyWindow, completedMessage, generation);
+        worker_ = std::thread(&NavigationWorker::Run, this, std::move(result),
+            path, currentSeconds, kind, notifyWindow, completedMessage, generation);
     } catch (...) {
-        error = L"フレーム移動スレッドを開始できませんでした。";
+        setStartError(L"フレーム移動スレッドを開始できませんでした。");
         return false;
     }
     return true;
 }
 
-void NavigationWorker::Run(std::wstring path, double currentSeconds,
-    NavigationKind kind, HWND notifyWindow, UINT completedMessage,
-    std::uint64_t generation)
+void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
+    std::wstring path, double currentSeconds, NavigationKind kind,
+    HWND notifyWindow, UINT completedMessage, std::uint64_t generation)
 {
-    auto result = std::unique_ptr<NavigationResult>(new (std::nothrow) NavigationResult());
-    if (!result) return;
-    result->generation = generation;
+    try {
 
     const auto fail = [&](const std::wstring& message) {
         result->success = false;
@@ -399,6 +419,11 @@ void NavigationWorker::Run(std::wstring path, double currentSeconds,
                 }
             }
         }
+    }
+
+    } catch (...) {
+        result->success = false;
+        result->internalError = true;
     }
 
     if (cancelled_.load()) return;

@@ -421,9 +421,12 @@ namespace
         g_navigationActive = false;
 
         if (!owned->success) {
-            if (!owned->error.empty() &&
-                owned->error != L"フレーム移動はキャンセルされました。")
+            if (owned->internalError) {
+                SetStatusMessage(L"フレーム移動中に予期しないエラーが発生しました。");
+            } else if (!owned->error.empty() &&
+                owned->error != L"フレーム移動はキャンセルされました。") {
                 SetStatusMessage( owned->error.c_str());
+            }
             UpdateBoundaryUi();
             return;
         }
