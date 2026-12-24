@@ -789,7 +789,8 @@ namespace
         if (!owned) return;
         if (!owned->success) {
             if (!g_seekPreviewActive || !g_videoLoaded ||
-                (owned->serial != 0 && owned->serial != g_seekPreviewSerial))
+                (!owned->workerFailed && owned->serial != 0 &&
+                    owned->serial != g_seekPreviewSerial))
                 return;
             StopSeekPreview(GetParent(g_seekBar));
             g_seekDragging = false;

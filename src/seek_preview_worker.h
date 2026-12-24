@@ -14,6 +14,7 @@ struct SeekPreviewResult
 {
     std::uint64_t serial = 0;
     bool success = true;
+    bool workerFailed = false;
     double seconds = 0.0;
     VideoFrame frame;
 };
