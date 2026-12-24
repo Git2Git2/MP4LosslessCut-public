@@ -794,7 +794,6 @@ namespace
                 return;
             StopSeekPreview(GetParent(g_seekBar));
             g_seekDragging = false;
-            g_seekCommitHandled = false;
             RestoreSeekPlayback(GetParent(g_seekBar));
             SetStatusMessage(L"シークプレビューに失敗しました。");
             UpdateBoundaryUi();
