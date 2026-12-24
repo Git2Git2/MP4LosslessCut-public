@@ -1,0 +1,171 @@
+name: Windows x64 build, tests, and ZIP
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: '383f2d8161f32597e5f61ee3685283cefd5d48cd'
+
+      - name: Apply project FFmpeg build patch
+        shell: pwsh
+        run: |
+          $portfile = Join-Path $env:VCPKG_ROOT "ports/ffmpeg/portfile.cmake"
+          $portText = [System.IO.File]::ReadAllText($portfile)
+          $needle = 'message(STATUS "Building Options: ${OPTIONS}")'
+          if ($portText.Contains("--disable-encoders")) { throw "FFmpeg encoder-disable option was already applied unexpectedly." }
+          if (-not $portText.Contains($needle)) { throw "The pinned FFmpeg port does not contain the final configure-options anchor." }
+          $replacement = '# This application only decodes; keep FFmpeg encoders out of the build.' + [Environment]::NewLine + 'string(APPEND OPTIONS " --disable-encoders")' + [Environment]::NewLine + $needle
+          $portText = $portText.Replace($needle, $replacement)
+          [System.IO.File]::WriteAllText($portfile, $portText, [System.Text.UTF8Encoding]::new($false))
+          if (-not [System.IO.File]::ReadAllText($portfile).Contains('string(APPEND OPTIONS " --disable-encoders")')) {
+            throw "FFmpeg encoder-disable option was not written to the final port options."
+          }
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_TARGET_TRIPLET=x64-windows-staticcrt" `
+            "-DVCPKG_OVERLAY_TRIPLETS=$env:GITHUB_WORKSPACE/triplets"
+
+      - name: Build Release
+        run: cmake --build build --config Release --parallel
+
+      - name: Run native tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify runtime dependencies
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe was not found."
+          }
+
+          $vsInstall = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vsInstall) {
+            throw "Visual Studio installation was not found."
+          }
+
+          $dumpbinRoot = Join-Path $vsInstall "VC/Tools/MSVC"
+          $dumpbin = Get-ChildItem -Path $dumpbinRoot -Filter dumpbin.exe -Recurse |
+            Sort-Object FullName |
+            Select-Object -Last 1
+
+          if (-not $dumpbin) {
+            throw "dumpbin.exe was not found."
+          }
+
+          $ffmpegBin = "build/vcpkg_installed/x64-windows-staticcrt/bin"
+          $dlls = @(Get-ChildItem -Path $ffmpegBin -Filter *.dll -File)
+          if (-not $dlls) {
+            throw "FFmpeg runtime DLLs were not found."
+          }
+
+          $requiredDllPatterns = @("avcodec-*.dll", "avformat-*.dll", "avutil-*.dll", "swresample-*.dll")
+          foreach ($pattern in $requiredDllPatterns) {
+            if (-not (Get-ChildItem -Path $ffmpegBin -Filter $pattern -File)) {
+              throw "Required FFmpeg runtime DLL is missing: $pattern"
+            }
+          }
+
+          $binaries = @((Resolve-Path "build/Release/MP4LosslessCut.exe").Path) + @($dlls | ForEach-Object { $_.FullName })
+          foreach ($binary in $binaries) {
+            Write-Host "Inspecting $binary"
+            $dependencies = & $dumpbin.FullName /dependents $binary
+            if ($LASTEXITCODE -ne 0) {
+              throw "Dependency inspection failed for $binary"
+            }
+            $dependencies | ForEach-Object { Write-Host $_ }
+            if ($dependencies -match '(?i)(VCRUNTIME140|MSVCP140)') {
+              throw "A binary still depends on a Visual C++ runtime DLL: $binary"
+            }
+          }
+
+          Write-Host "No dynamic MSVC runtime dependency detected."
+
+      - name: Create and verify ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "build/Release/MP4LosslessCut.exe" "dist/MP4LosslessCut.exe"
+          Copy-Item "build/vcpkg_installed/x64-windows-staticcrt/bin/*.dll" "dist/"
+          @"
+          Application=MP4LosslessCut
+          Version=0.2.0
+          Commit=$env:GITHUB_SHA
+          Configuration=Release
+          Architecture=x64
+          MSVCRuntime=Static
+          FFmpeg=9.1
+          FFmpegFeatures=avcodec,avformat,swresample
+          FFmpegEncoders=Disabled
+          FFmpegTriplet=x64-windows-staticcrt
+          VcpkgBaseline=383f2d8161f32597e5f61ee3685283cefd5d48cd
+          "@ | Set-Content -Path "dist/build-info.txt" -Encoding utf8
+
+          @"
+          This software uses libraries from the FFmpeg project under the GNU Lesser General Public License (LGPL) version 2.1 or later.
+          FFmpeg project: https://ffmpeg.org/
+          The FFmpeg libraries are dynamically linked DLLs and may be replaced independently.
+          FFmpeg n9.1 corresponding source: https://github.com/FFmpeg/FFmpeg/tree/n9.1
+          This project disables FFmpeg encoders through patches/ffmpeg-disable-encoders.patch.
+          The application links to FFmpeg DLLs dynamically; the FFmpeg libraries can be replaced independently.
+          FFmpeg license text and source are available from the upstream FFmpeg repository.
+          "@ | Set-Content -LiteralPath "dist/THIRD-PARTY-NOTICES.txt" -Encoding utf8
+
+          $appZipPath = "dist/MP4LosslessCut-windows-x64.zip"
+          $temporaryAppZip = Join-Path $env:RUNNER_TEMP "MP4LosslessCut-windows-x64.zip"
+          $appFiles = @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt") + @(Get-ChildItem -LiteralPath "dist" -Filter *.dll -File | ForEach-Object { $_.Name })
+          Compress-Archive -Path ($appFiles | ForEach-Object { Join-Path "dist" $_ }) -DestinationPath $temporaryAppZip -Force
+          Copy-Item -LiteralPath $temporaryAppZip -Destination $appZipPath -Force
+
+          $testRoot = Join-Path $env:RUNNER_TEMP "mp4losslesscut-package-check"
+          if (Test-Path $testRoot) { Remove-Item $testRoot -Recurse -Force }
+          New-Item -ItemType Directory -Path $testRoot | Out-Null
+          $appTestRoot = Join-Path $testRoot "app"
+          New-Item -ItemType Directory -Path $appTestRoot | Out-Null
+          Expand-Archive -LiteralPath $appZipPath -DestinationPath $appTestRoot
+
+          foreach ($relativePath in @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $appTestRoot $relativePath) -PathType Leaf)) { throw "Required application package file is missing: $relativePath" }
+          }
+          $dlls = @(Get-ChildItem -LiteralPath $appTestRoot -Filter *.dll -File)
+          if ($dlls.Count -lt 4) { throw "The application ZIP does not contain all expected FFmpeg runtime DLLs." }
+          $buildInfo = Get-Content -LiteralPath (Join-Path $appTestRoot "build-info.txt") -Raw
+          if ($buildInfo -notmatch "(?m)^Commit=$([regex]::Escape($env:GITHUB_SHA))\s*$") { throw "The package build-info.txt does not match the source commit." }
+          if ($buildInfo -notmatch "(?m)^Architecture=x64\s*$") { throw "The package is not marked as x64." }
+          Write-Host "Application ZIP size: $((Get-Item $appZipPath).Length) bytes"
+          Write-Host "Application package contents verified."
+
+      - name: Upload application artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MP4LosslessCut-windows-x64
+          path: dist/MP4LosslessCut-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 1
+
