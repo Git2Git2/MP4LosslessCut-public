@@ -13,6 +13,7 @@
 struct SeekPreviewResult
 {
     std::uint64_t serial = 0;
+    bool success = true;
     double seconds = 0.0;
     VideoFrame frame;
 };
@@ -31,7 +32,8 @@ public:
     void Stop();
 
 private:
-    void Run(std::wstring path);
+    void Run(std::wstring path) noexcept;
+    void RunImpl(std::wstring path);
     std::thread worker_;
     std::atomic_bool stopping_{ false };
     std::atomic_bool cancelActive_{ false };

@@ -4,6 +4,15 @@
 #include <string>
 #include <vector>
 
+constexpr int kMaxVideoWidth = 3840;
+constexpr int kMaxVideoHeight = 2160;
+
+inline bool IsSupportedFrameSize(int width, int height) noexcept
+{
+    return width > 0 && height > 0 &&
+        width <= kMaxVideoWidth && height <= kMaxVideoHeight;
+}
+
 struct VideoFrame
 {
     int width = 0;

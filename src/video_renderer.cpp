@@ -231,7 +231,7 @@ bool VideoRenderer::Initialize(HWND window, std::wstring& error)
 
 bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
 {
-    if (frame.width <= 0 || frame.height <= 0) {
+    if (!IsSupportedFrameSize(frame.width, frame.height)) {
         error = L"映像フレームのデータが不正です。";
         return false;
     }
@@ -265,7 +265,7 @@ bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
         ? frame.width / 2 + frame.width % 2 : 0;
     const int chromaHeight = frame.height > 0
         ? frame.height / 2 + frame.height % 2 : 0;
-    if (!impl_->initialized || frame.width <= 0 || frame.height <= 0 ||
+    if (!impl_->initialized || !IsSupportedFrameSize(frame.width, frame.height) ||
         !frame.planes[0] || !frame.planes[1] || !frame.planes[2] ||
         frame.strides[0] < frame.width ||
         frame.strides[1] < chromaWidth || frame.strides[2] < chromaWidth ||

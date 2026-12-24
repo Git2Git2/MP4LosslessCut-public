@@ -70,9 +70,12 @@ namespace
         if (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P)
             return false;
         const int width = source->width, height = source->height;
+        if (!IsSupportedFrameSize(width, height) ||
+            !source->data[0] || !source->data[1] || !source->data[2])
+            return false;
         const int chromaWidth = (width + 1) / 2;
         const int chromaHeight = (height + 1) / 2;
-        if (width <= 0 || height <= 0 || source->linesize[0] < width ||
+        if (source->linesize[0] < width ||
             source->linesize[1] < chromaWidth || source->linesize[2] < chromaWidth)
             return false;
 

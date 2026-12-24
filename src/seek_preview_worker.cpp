@@ -62,9 +62,12 @@ namespace
             return false;
         const int width = source->width;
         const int height = source->height;
+        if (!IsSupportedFrameSize(width, height) || !source->data[0] ||
+            !source->data[1] || (planar420 && !source->data[2]))
+            return false;
         const int chromaWidth = (width + 1) / 2;
         const int chromaHeight = (height + 1) / 2;
-        if (width <= 0 || height <= 0 || source->linesize[0] < width ||
+        if (source->linesize[0] < width ||
             source->linesize[1] < (semiPlanar420 ? chromaWidth * 2 : chromaWidth) ||
             (planar420 && source->linesize[2] < chromaWidth))
             return false;
@@ -110,6 +113,17 @@ namespace
         AVCodecContext* value = nullptr;
         ~PreviewCodec() { avcodec_free_context(&value); }
     };
+
+    void PostPreviewFailure(HWND window, UINT message, std::uint64_t serial) noexcept
+    {
+        if (!window || !message) return;
+        auto* result = new (std::nothrow) SeekPreviewResult();
+        if (!result) return;
+        result->serial = serial;
+        result->success = false;
+        if (!PostMessageW(window, message, 0, reinterpret_cast<LPARAM>(result)))
+            delete result;
+    }
 
     struct PreviewHardwareState
     {
@@ -203,8 +217,32 @@ void SeekPreviewWorker::Stop()
     message_ = 0;
 }
 
-void SeekPreviewWorker::Run(std::wstring path)
+void SeekPreviewWorker::Run(std::wstring path) noexcept
 {
+    try {
+        RunImpl(std::move(path));
+    } catch (...) {
+        if (!stopping_.load())
+            PostPreviewFailure(notifyWindow_, message_, latestSerial_.load());
+    }
+}
+
+void SeekPreviewWorker::RunImpl(std::wstring path)
+{
+    bool initialized = false;
+    struct InitializationGuard
+    {
+        bool& initialized;
+        const std::atomic_bool& stopping;
+        const std::atomic<std::uint64_t>& latestSerial;
+        HWND window;
+        UINT message;
+        ~InitializationGuard()
+        {
+            if (!initialized && !stopping.load())
+                PostPreviewFailure(window, message, latestSerial.load());
+        }
+    } initializationGuard{ initialized, stopping_, latestSerial_, notifyWindow_, message_ };
     const std::string utf8 = ToUtf8(path);
     if (utf8.empty()) return;
 
@@ -230,6 +268,11 @@ void SeekPreviewWorker::Run(std::wstring path)
     PreviewCodec codec;
     PreviewHardwareState hardwareState;
     AVBufferRef* hardwareDevice = nullptr;
+    struct HardwareDeviceCleanup
+    {
+        AVBufferRef*& value;
+        ~HardwareDeviceCleanup() { av_buffer_unref(&value); }
+    } hardwareDeviceCleanup{ hardwareDevice };
     for (int index = 0;; ++index) {
         const AVCodecHWConfig* config = avcodec_get_hw_config(decoder, index);
         if (!config) break;
@@ -250,6 +293,20 @@ void SeekPreviewWorker::Run(std::wstring path)
     AVFrame* frame = av_frame_alloc();
     AVFrame* lastFrame = av_frame_alloc();
     AVFrame* transferFrame = av_frame_alloc();
+    struct AvFrameCleanup
+    {
+        AVPacket*& packet;
+        AVFrame*& frame;
+        AVFrame*& lastFrame;
+        AVFrame*& transferFrame;
+        ~AvFrameCleanup()
+        {
+            av_packet_free(&packet);
+            av_frame_free(&frame);
+            av_frame_free(&lastFrame);
+            av_frame_free(&transferFrame);
+        }
+    } avFrameCleanup{ packet, frame, lastFrame, transferFrame };
     bool decoderOpened = false;
     if (codec.value &&
         avcodec_parameters_to_context(codec.value, stream->codecpar) >= 0) {
@@ -278,14 +335,9 @@ void SeekPreviewWorker::Run(std::wstring path)
             decoderOpened = avcodec_open2(codec.value, decoder, nullptr) >= 0;
         }
     }
-    av_buffer_unref(&hardwareDevice);
-    if (!decoderOpened || !packet || !frame || !lastFrame || !transferFrame) {
-        av_packet_free(&packet);
-        av_frame_free(&frame);
-        av_frame_free(&lastFrame);
-        av_frame_free(&transferFrame);
+    if (!decoderOpened || !packet || !frame || !lastFrame || !transferFrame)
         return;
-    }
+    initialized = true;
     const std::int64_t origin = stream->start_time != AV_NOPTS_VALUE
         ? stream->start_time : 0;
     const std::int64_t originUs = av_rescale_q(origin, stream->time_base, AV_TIME_BASE_Q);
@@ -316,6 +368,7 @@ void SeekPreviewWorker::Run(std::wstring path)
             static_cast<long double>(targetSeconds) * AV_TIME_BASE;
         if (targetWide < 0.0L ||
             targetWide > static_cast<long double>(std::numeric_limits<std::int64_t>::max())) {
+            PostPreviewFailure(notifyWindow_, message_, serial);
             finishRequest();
             continue;
         }
@@ -334,6 +387,8 @@ void SeekPreviewWorker::Run(std::wstring path)
             const int seekResult = av_seek_frame(format.value, videoIndex, targetTimestamp,
                 AVSEEK_FLAG_BACKWARD);
             if (seekResult < 0) {
+                if (!cancelActive_.load() && !stopping_.load())
+                    PostPreviewFailure(notifyWindow_, message_, serial);
                 finishRequest();
                 av_packet_unref(packet);
                 decoderPositionValid = false;
@@ -363,6 +418,8 @@ void SeekPreviewWorker::Run(std::wstring path)
                         delete raw;
                 }
             }
+            if (!copied && !cancelActive_.load() && !stopping_.load())
+                PostPreviewFailure(notifyWindow_, message_, serial);
             finishRequest();
             continue;
         }
@@ -601,15 +658,15 @@ void SeekPreviewWorker::Run(std::wstring path)
                 SeekPreviewResult* raw = result.release();
                 if (!PostMessageW(notifyWindow_, message_, 0, reinterpret_cast<LPARAM>(raw)))
                     delete raw;
+                found = true;
             }
         }
+        if (!found && !cancelActive_.load() && !stopping_.load() &&
+            latestSerial_.load() == serial)
+            PostPreviewFailure(notifyWindow_, message_, serial);
         if (cancelActive_.load() || readFailed)
             decoderPositionValid = false;
         finishRequest();
     }
 
-    av_packet_free(&packet);
-    av_frame_free(&frame);
-    av_frame_free(&lastFrame);
-    av_frame_free(&transferFrame);
 }

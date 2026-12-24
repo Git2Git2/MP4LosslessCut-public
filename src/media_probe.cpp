@@ -154,7 +154,7 @@ namespace
             }
             const int width = frame.frame->width;
             const int height = frame.frame->height;
-            if (width <= 0 || height <= 0)
+            if (!IsSupportedFrameSize(width, height))
             {
                 error = L"映像フレームの寸法が不正です。";
                 return false;
@@ -405,8 +405,7 @@ bool ProbeMp4File(
         return false;
     }
 
-    if (video->width <= 0 || video->height <= 0 ||
-        video->width > 3840 || video->height > 2160)
+    if (!IsSupportedFrameSize(video->width, video->height))
     {
         error = L"映像サイズが対応範囲外です（最大3840×2160）。";
         return false;

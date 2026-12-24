@@ -203,7 +203,7 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
         const int height = decoded->height;
         const int chromaWidth = width > 0 ? width / 2 + width % 2 : 0;
         if ((format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) ||
-            width <= 0 || height <= 0 ||
+            !IsSupportedFrameSize(width, height) ||
             !decoded->data[0] || !decoded->data[1] || !decoded->data[2] ||
             decoded->linesize[0] < width || decoded->linesize[1] < chromaWidth ||
             decoded->linesize[2] < chromaWidth)

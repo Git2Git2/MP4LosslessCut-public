@@ -109,6 +109,7 @@ namespace
     bool g_seekResumePlayback = false;
     bool g_seekWasPaused = false;
     double g_seekPreviewRequestedSeconds = 0.0;
+    double g_seekOriginalSeconds = 0.0;
     std::uint64_t g_seekPreviewSerial = 0;
     std::uint64_t g_seekPreviewDisplayedSerial = 0;
     VideoPlayback g_playback;
@@ -711,11 +712,39 @@ namespace
         UpdateBoundaryUi();
     }
 
-    void StartSeekPreview(HWND window)
+    bool RestoreSeekPlayback(HWND window)
     {
-        if (g_seekPreviewActive || !g_videoLoaded || g_sourcePath.empty())
-            return;
+        g_playback.SetPositionSeconds(g_seekOriginalSeconds);
+        if (g_seekResumePlayback) {
+            std::wstring error;
+            if (!StartPlaybackWorkers(window, g_seekOriginalSeconds, error)) {
+                g_playbackActive = false;
+                g_playbackPaused = false;
+                SetWindowTextW(g_playButton, L"再生");
+                if (!error.empty()) SetStatusMessage(error.c_str());
+                UpdatePlaybackTimer(window);
+                return false;
+            }
+            g_playbackActive = true;
+            g_playbackPaused = false;
+            SetWindowTextW(g_playButton, L"一時停止");
+        } else {
+            g_playbackActive = false;
+            g_playbackPaused = false;
+            SetWindowTextW(g_playButton, g_seekWasPaused ? L"再開" : L"再生");
+        }
+        UpdatePlaybackTimer(window);
+        UpdateTimelineUi(g_seekOriginalSeconds);
+        UpdateBoundaryUi();
+        return true;
+    }
 
+    bool StartSeekPreview(HWND window)
+    {
+        if (g_seekPreviewActive) return true;
+        if (!g_videoLoaded || g_sourcePath.empty()) return false;
+        g_seekOriginalSeconds = (std::clamp)(g_playback.PositionSeconds(),
+            0.0, g_durationSeconds);
         g_seekResumePlayback = g_playbackActive && !g_playbackPaused;
         g_seekWasPaused = g_playbackActive && g_playbackPaused;
         g_seekPreviewPendingCommit = false;
@@ -731,13 +760,16 @@ namespace
         std::wstring error;
         if (!g_seekPreviewWorker.Start(g_sourcePath, window,
             kSeekPreviewFrameMessage, error)) {
-            SetStatusMessage(error.c_str());
-            return;
+            RestoreSeekPlayback(window);
+            SetStatusMessage(error.empty()
+                ? L"シークプレビューを開始できませんでした。" : error.c_str());
+            return false;
         }
         g_seekPreviewActive = true;
         g_seekPreviewSerial = 0;
         g_seekPreviewDisplayedSerial = 0;
         SetTimer(window, kSeekPreviewTimerId, 80, nullptr);
+        return true;
     }
 
     void RequestSeekPreviewAtCurrentPosition(bool interruptActive = false)
@@ -754,10 +786,21 @@ namespace
     void HandleSeekPreviewFrame(SeekPreviewResult* result)
     {
         std::unique_ptr<SeekPreviewResult> owned(result);
-        if (!owned || (!g_seekDragging && !g_seekPreviewPendingCommit) ||
-            !g_seekPreviewActive || !g_videoLoaded) {
+        if (!owned) return;
+        if (!owned->success) {
+            if (!g_seekPreviewActive || !g_videoLoaded ||
+                (owned->serial != 0 && owned->serial != g_seekPreviewSerial))
+                return;
+            StopSeekPreview(GetParent(g_seekBar));
+            g_seekDragging = false;
+            g_seekCommitHandled = false;
+            RestoreSeekPlayback(GetParent(g_seekBar));
+            SetStatusMessage(L"シークプレビューに失敗しました。");
+            UpdateBoundaryUi();
             return;
         }
+        if ((!g_seekDragging && !g_seekPreviewPendingCommit) ||
+            !g_seekPreviewActive || !g_videoLoaded) return;
 
         // While dragging, show completed intermediate frames instead of
         // discarding every result merely because the thumb moved again.
@@ -1428,17 +1471,24 @@ namespace
                     g_seekCommitHandled = false;
                     g_seekPreviewPendingCommit = false;
                     if (startPreview) {
-                        StartSeekPreview(window);
-                        // Submit once immediately; subsequent drag requests are
-                        // driven only by the 80 ms preview timer.
-                        RequestSeekPreviewAtCurrentPosition();
+                        if (!StartSeekPreview(window)) {
+                            g_seekDragging = false;
+                            g_seekPreviewPendingCommit = false;
+                        } else {
+                            // Submit once immediately; subsequent drag requests are
+                            // driven only by the 80 ms preview timer.
+                            RequestSeekPreviewAtCurrentPosition();
+                        }
                     }
                 } else if (discreteMove) {
                     g_seekDragging = false;
-                    if (!g_seekPreviewActive)
-                        StartSeekPreview(window);
-                    g_seekPreviewPendingCommit = true;
-                    RequestSeekPreviewAtCurrentPosition(true);
+                    if (!g_seekPreviewActive && !StartSeekPreview(window)) {
+                        g_seekDragging = false;
+                        g_seekPreviewPendingCommit = false;
+                    } else {
+                        g_seekPreviewPendingCommit = true;
+                        RequestSeekPreviewAtCurrentPosition(true);
+                    }
                 }
 
                 const bool commit = code == TB_THUMBPOSITION ||
@@ -1450,10 +1500,13 @@ namespace
                     g_seekCommitHandled = false;
                 if (commit && g_durationSeconds > 0.0 && !g_sourcePath.empty()) {
                     g_seekDragging = false;
-                    if (!g_seekPreviewActive)
-                        StartSeekPreview(window);
-                    g_seekPreviewPendingCommit = true;
-                    RequestSeekPreviewAtCurrentPosition(true);
+                    if (!g_seekPreviewActive && !StartSeekPreview(window)) {
+                        g_seekDragging = false;
+                        g_seekPreviewPendingCommit = false;
+                    } else {
+                        g_seekPreviewPendingCommit = true;
+                        RequestSeekPreviewAtCurrentPosition(true);
+                    }
                 }
                 // The custom timeline is painted as one surface. Native trackbar
                 // thumb invalidation only covers the new thumb rectangle, which
