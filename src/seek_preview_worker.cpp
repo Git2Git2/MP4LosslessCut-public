@@ -114,13 +114,15 @@ namespace
         ~PreviewCodec() { avcodec_free_context(&value); }
     };
 
-    void PostPreviewFailure(HWND window, UINT message, std::uint64_t serial) noexcept
+    void PostPreviewFailure(HWND window, UINT message, std::uint64_t serial,
+        bool workerFailed = false) noexcept
     {
         if (!window || !message) return;
         auto* result = new (std::nothrow) SeekPreviewResult();
         if (!result) return;
         result->serial = serial;
         result->success = false;
+        result->workerFailed = workerFailed;
         if (!PostMessageW(window, message, 0, reinterpret_cast<LPARAM>(result)))
             delete result;
     }
@@ -223,7 +225,7 @@ void SeekPreviewWorker::Run(std::wstring path) noexcept
         RunImpl(std::move(path));
     } catch (...) {
         if (!stopping_.load())
-            PostPreviewFailure(notifyWindow_, message_, latestSerial_.load());
+            PostPreviewFailure(notifyWindow_, message_, latestSerial_.load(), true);
     }
 }
 
@@ -240,7 +242,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         ~InitializationGuard()
         {
             if (!initialized && !stopping.load())
-                PostPreviewFailure(window, message, latestSerial.load());
+                PostPreviewFailure(window, message, latestSerial.load(), true);
         }
     } initializationGuard{ initialized, stopping_, latestSerial_, notifyWindow_, message_ };
     const std::string utf8 = ToUtf8(path);
