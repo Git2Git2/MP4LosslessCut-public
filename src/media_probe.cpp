@@ -434,6 +434,11 @@ bool ProbeMp4File(
         }
     }
 
+    for (unsigned int i = 0; i < owner.context->nb_streams; ++i) {
+        if (owner.context->streams[i] && owner.context->streams[i] != videoStream)
+            owner.context->streams[i]->discard = AVDISCARD_ALL;
+    }
+
     std::wstring pixelFormat;
     if (!DecodeFirstVideoFrame(
             owner.context, videoStream, cancelled, pixelFormat, error, firstFrame))

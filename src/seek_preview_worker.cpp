@@ -264,6 +264,10 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         format.value, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (videoIndex < 0) return;
     AVStream* stream = format.value->streams[videoIndex];
+    for (unsigned int i = 0; i < format.value->nb_streams; ++i) {
+        if (format.value->streams[i] && static_cast<int>(i) != videoIndex)
+            format.value->streams[i]->discard = AVDISCARD_ALL;
+    }
     const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
     if (!decoder) return;
 

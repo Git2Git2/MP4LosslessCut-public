@@ -379,6 +379,10 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
             AudioDiagnostic(L"seek to requested position failed"); return;
         }
     }
+    for (unsigned int i = 0; i < format.value->nb_streams; ++i) {
+        if (format.value->streams[i] && static_cast<int>(i) != audioIndex)
+            format.value->streams[i]->discard = AVDISCARD_ALL;
+    }
     const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
     if (!decoder) return;
 

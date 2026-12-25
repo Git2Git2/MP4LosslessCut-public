@@ -158,6 +158,10 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
     const int streamIndex = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (streamIndex < 0) { avformat_close_input(&format); return; }
     AVStream* stream = format->streams[streamIndex];
+    for (unsigned int i = 0; i < format->nb_streams; ++i) {
+        if (format->streams[i] && static_cast<int>(i) != streamIndex)
+            format->streams[i]->discard = AVDISCARD_ALL;
+    }
     const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
     AVCodecContext* codec = decoder ? avcodec_alloc_context3(decoder) : nullptr;
     AVPacket* packet = av_packet_alloc();

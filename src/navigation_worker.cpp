@@ -198,6 +198,10 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                 fail(L"映像ストリームが見つかりません。");
             } else {
                 AVStream* stream = format.value->streams[videoIndex];
+                for (unsigned int i = 0; i < format.value->nb_streams; ++i) {
+                    if (format.value->streams[i] && static_cast<int>(i) != videoIndex)
+                        format.value->streams[i]->discard = AVDISCARD_ALL;
+                }
                 const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
                 CodecOwner codec;
                 PacketOwner packet;
