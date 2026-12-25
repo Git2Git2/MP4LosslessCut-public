@@ -144,6 +144,8 @@ struct VideoRenderer::Impl
     int frameWidth = 0;
     int frameHeight = 0;
     bool initialized = false;
+    bool videoSupportEnabled = false;
+    std::recursive_mutex d3dMutex;
 
     void ReleaseTarget()
     {
@@ -164,6 +166,7 @@ VideoRenderer::~VideoRenderer() = default;
 
 bool VideoRenderer::Initialize(HWND window, std::wstring& error)
 {
+    std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     impl_->window = window;
     RECT rc{};
     GetClientRect(window, &rc);
@@ -184,9 +187,26 @@ bool VideoRenderer::Initialize(HWND window, std::wstring& error)
     D3D_FEATURE_LEVEL obtained{};
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
     HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
         &sd, &impl_->swapChain, &impl_->device, &obtained, &impl_->context);
+    impl_->videoSupportEnabled = SUCCEEDED(hr);
     if (FAILED(hr)) {
+        // A failed creation attempt may leave partial COM outputs. Clear them
+        // before retrying without video support so ordinary rendering remains
+        // available on GPUs/drivers that cannot create a video-capable device.
+        impl_->swapChain.Reset();
+        impl_->context.Reset();
+        impl_->device.Reset();
+        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+            &sd, &impl_->swapChain, &impl_->device, &obtained, &impl_->context);
+    }
+    if (FAILED(hr)) {
+        impl_->swapChain.Reset();
+        impl_->context.Reset();
+        impl_->device.Reset();
+        impl_->videoSupportEnabled = false;
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
             &sd, &impl_->swapChain, &impl_->device, &obtained, &impl_->context);
@@ -231,6 +251,7 @@ bool VideoRenderer::Initialize(HWND window, std::wstring& error)
 
 bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
 {
+    std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     if (!IsSupportedFrameSize(frame.width, frame.height)) {
         error = L"映像フレームのデータが不正です。";
         return false;
@@ -261,6 +282,7 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
 
 bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
 {
+    std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     const int chromaWidth = frame.width > 0
         ? frame.width / 2 + frame.width % 2 : 0;
     const int chromaHeight = frame.height > 0
@@ -367,6 +389,7 @@ bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
 
 void VideoRenderer::ClearFrame()
 {
+    std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     impl_->frameWidth = 0;
     impl_->frameHeight = 0;
     Render();
@@ -374,6 +397,7 @@ void VideoRenderer::ClearFrame()
 
 void VideoRenderer::ReleaseFrameResources()
 {
+    std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     if (!impl_->initialized) return;
     if (impl_->context) {
         ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr };
@@ -392,6 +416,7 @@ void VideoRenderer::ReleaseFrameResources()
 
 void VideoRenderer::Resize()
 {
+    std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     if (!impl_->initialized) return;
     impl_->ReleaseTarget();
     RECT rc{}; GetClientRect(impl_->window, &rc);
@@ -404,6 +429,7 @@ void VideoRenderer::Resize()
 
 void VideoRenderer::Render()
 {
+    std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     if (!impl_->initialized || !impl_->renderTarget) return;
     RECT rc{}; GetClientRect(impl_->window, &rc);
     const float width = static_cast<float>(std::max<LONG>(1, rc.right - rc.left));
@@ -438,4 +464,18 @@ void VideoRenderer::Render()
         impl_->context->PSSetShaderResources(0, 3, nullResources);
     }
     impl_->swapChain->Present(1, 0);
+}
+ID3D11Device* VideoRenderer::D3D11Device() const noexcept
+{
+    return impl_->device.Get();
+}
+
+bool VideoRenderer::D3D11VideoSupportEnabled() const noexcept
+{
+    return impl_->videoSupportEnabled;
+}
+
+std::recursive_mutex& VideoRenderer::D3D11Mutex() noexcept
+{
+    return impl_->d3dMutex;
 }
