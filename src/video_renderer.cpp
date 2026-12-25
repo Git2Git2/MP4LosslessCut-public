@@ -579,8 +579,8 @@ void VideoRenderer::Render()
         impl_->context->PSSetSamplers(0, 1, impl_->sampler.GetAddressOf());
         impl_->context->PSSetConstantBuffers(0, 1, impl_->colorBuffer.GetAddressOf());
         impl_->context->Draw(3, 0);
-        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr };
-        impl_->context->PSSetShaderResources(0, 3, nullResources);
+        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr, nullptr };
+        impl_->context->PSSetShaderResources(0, 4, nullResources);
     }
     impl_->swapChain->Present(1, 0);
 }
