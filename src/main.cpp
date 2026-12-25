@@ -642,7 +642,7 @@ namespace
             return false;
         if (!g_playback.Start(g_sourcePath, window, kPlaybackFrameMessage,
             g_audioPlayback.ClockSource(), g_audioPlayback.ClockActiveSource(),
-            startSeconds, &g_playbackStartGate, error)) {
+            startSeconds, &g_playbackStartGate, &g_videoRenderer, error)) {
             g_playbackStartGate.released.store(true);
             g_audioPlayback.Stop();
             return false;
@@ -1002,9 +1002,16 @@ namespace
     void HandlePlaybackFrame()
     {
         const VideoFrameView* frame = g_playback.PendingFrameView();
+        bool rendered = true;
         if (frame) {
             std::wstring error;
-            if (!g_videoRenderer.SetFrame(*frame, error)) {
+            rendered = frame->d3d11
+                ? g_videoRenderer.SetD3D11Frame(
+                    static_cast<ID3D11Texture2D*>(frame->d3d11Texture),
+                    static_cast<UINT>(frame->d3d11ArraySlice),
+                    frame->width, frame->height, frame->fullRange, frame->bt709, error)
+                : g_videoRenderer.SetFrame(*frame, error);
+            if (!rendered) {
                 SetStatusMessage(error.c_str());
             } else if (frame->timestampValid) {
                 g_displayedFramePoint.valid = true;
@@ -1013,9 +1020,9 @@ namespace
                 g_displayedFramePoint.seconds = frame->seconds;
             }
         }
-        // SetFrame's UpdateSubresource calls have consumed the source pointers.
-        // Only now may the playback worker unref and reuse its AVFrame storage.
-        g_playback.FramePresented();
+        // Stop this worker if the renderer cannot present a hardware frame.
+        // The AVFrame remains referenced until this acknowledgement is received.
+        g_playback.FramePresented(frame == nullptr || rendered);
     }
 
     void StartOrTogglePlayback(HWND window)

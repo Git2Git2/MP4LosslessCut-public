@@ -3,11 +3,15 @@
 #include <windows.h>
 
 #include "video_playback.h"
+#include "video_renderer.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_d3d11va.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/mathematics.h>
 }
 
@@ -36,6 +40,66 @@ namespace
         return result;
     }
 
+    void LockD3D11(void* opaque)
+    {
+        static_cast<std::recursive_mutex*>(opaque)->lock();
+    }
+
+    void UnlockD3D11(void* opaque)
+    {
+        static_cast<std::recursive_mutex*>(opaque)->unlock();
+    }
+
+    AVBufferRef* CreateSharedD3D11Device(VideoRenderer* renderer)
+    {
+        if (!renderer || !renderer->D3D11VideoSupportEnabled() ||
+            !renderer->D3D11Device())
+            return nullptr;
+        AVBufferRef* reference = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+        if (!reference) return nullptr;
+        auto* deviceContext = reinterpret_cast<AVHWDeviceContext*>(reference->data);
+        auto* d3dContext = static_cast<AVD3D11VADeviceContext*>(deviceContext->hwctx);
+        ID3D11Device* device = renderer->D3D11Device();
+        device->AddRef();
+        d3dContext->device = device;
+        d3dContext->lock = LockD3D11;
+        d3dContext->unlock = UnlockD3D11;
+        d3dContext->lock_ctx = &renderer->D3D11Mutex();
+        d3dContext->BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+        if (av_hwdevice_ctx_init(reference) < 0) {
+            av_buffer_unref(&reference);
+            return nullptr;
+        }
+        return reference;
+    }
+
+    bool HasD3D11DecoderConfig(const AVCodec* decoder)
+    {
+        if (!decoder) return false;
+        for (int index = 0;; ++index) {
+            const AVCodecHWConfig* config = avcodec_get_hw_config(decoder, index);
+            if (!config) break;
+            if (config->pix_fmt == AV_PIX_FMT_D3D11 &&
+                config->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
+                (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
+                return true;
+        }
+        return false;
+    }
+
+    AVPixelFormat SelectD3D11Format(AVCodecContext*, const AVPixelFormat* formats)
+    {
+        if (!formats) return AV_PIX_FMT_NONE;
+        for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format)
+            if (*format == AV_PIX_FMT_D3D11) return *format;
+        for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format) {
+            const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(*format);
+            if (descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL))
+                return *format;
+        }
+        return AV_PIX_FMT_NONE;
+    }
+
     std::wstring ErrorText(int code)
     {
         char buffer[AV_ERROR_MAX_STRING_SIZE]{};
@@ -52,7 +116,7 @@ VideoPlayback::~VideoPlayback() { Stop(); }
 bool VideoPlayback::Start(const std::wstring& path, HWND notifyWindow, UINT frameMessage,
     const std::atomic<double>* audioClock,
     const std::atomic_bool* audioClockActive, double startSeconds,
-    PlaybackStartGate* startGate, std::wstring& error)
+    PlaybackStartGate* startGate, VideoRenderer* renderer, std::wstring& error)
 {
     Stop();
     std::string utf8 = ToUtf8Path(path);
@@ -72,9 +136,10 @@ bool VideoPlayback::Start(const std::wstring& path, HWND notifyWindow, UINT fram
         std::lock_guard<std::mutex> lock(mutex_);
         paused_ = false;
         waitingForFrame_ = false;
+        framePresentationFailed_ = false;
     }
     try {
-        worker_ = std::thread(&VideoPlayback::Run, this, std::move(utf8), startSeconds);
+        worker_ = std::thread(&VideoPlayback::Run, this, std::move(utf8), startSeconds, renderer);
     } catch (...) {
         stopping_.store(true);
         error = L"映像再生スレッドを開始できません。";
@@ -104,10 +169,11 @@ void VideoPlayback::Stop()
     startGate_ = nullptr;
 }
 
-void VideoPlayback::FramePresented()
+void VideoPlayback::FramePresented(bool success)
 {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        framePresentationFailed_ = !success;
         waitingForFrame_ = false;
     }
     condition_.notify_all();
@@ -119,7 +185,7 @@ const VideoFrameView* VideoPlayback::PendingFrameView()
     return waitingForFrame_ ? &currentFrameView_ : nullptr;
 }
 
-void VideoPlayback::Run(std::string utf8Path, double startSeconds)
+void VideoPlayback::Run(std::string utf8Path, double startSeconds, VideoRenderer* renderer)
 {
     struct StartupStatus
     {
@@ -163,16 +229,43 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
             format->streams[i]->discard = AVDISCARD_ALL;
     }
     const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
-    AVCodecContext* codec = decoder ? avcodec_alloc_context3(decoder) : nullptr;
+    AVCodecContext* codec = nullptr;
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
-    if (!codec || !packet || !frame ||
-        avcodec_parameters_to_context(codec, stream->codecpar) < 0 ||
-        avcodec_open2(codec, decoder, nullptr) < 0) {
+    AVBufferRef* sharedD3D11Device = nullptr;
+    bool codecOpened = false;
+    if (decoder && renderer &&
+        (stream->codecpar->codec_id == AV_CODEC_ID_H264 ||
+            stream->codecpar->codec_id == AV_CODEC_ID_HEVC) &&
+        HasD3D11DecoderConfig(decoder))
+        sharedD3D11Device = CreateSharedD3D11Device(renderer);
+
+    if (decoder && sharedD3D11Device) {
+        codec = avcodec_alloc_context3(decoder);
+        if (codec && avcodec_parameters_to_context(codec, stream->codecpar) >= 0) {
+            codec->pkt_timebase = stream->time_base;
+            codec->get_format = SelectD3D11Format;
+            codec->hw_device_ctx = av_buffer_ref(sharedD3D11Device);
+            if (codec->hw_device_ctx && avcodec_open2(codec, decoder, nullptr) >= 0)
+                codecOpened = true;
+        }
+        if (!codecOpened) avcodec_free_context(&codec);
+    }
+
+    // Fall back to software decoding if D3D11VA device or decoder setup fails.
+    if (!codecOpened && decoder) {
+        codec = avcodec_alloc_context3(decoder);
+        if (codec && avcodec_parameters_to_context(codec, stream->codecpar) >= 0) {
+            codec->pkt_timebase = stream->time_base;
+            if (avcodec_open2(codec, decoder, nullptr) >= 0)
+                codecOpened = true;
+        }
+    }
+    av_buffer_unref(&sharedD3D11Device);
+    if (!codecOpened || !codec || !packet || !frame) {
         av_frame_free(&frame); av_packet_free(&packet); avcodec_free_context(&codec);
         avformat_close_input(&format); return;
     }
-    codec->pkt_timebase = stream->time_base;
     if (startSeconds > 0.0) avcodec_flush_buffers(codec);
 
     const int64_t streamStartTimestamp = stream->start_time != AV_NOPTS_VALUE
@@ -206,18 +299,30 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
         const int width = decoded->width;
         const int height = decoded->height;
         const int chromaWidth = width > 0 ? width / 2 + width % 2 : 0;
-        if ((format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) ||
-            !IsSupportedFrameSize(width, height) ||
+        const bool d3d11Frame = format == AV_PIX_FMT_D3D11;
+        if (!IsSupportedFrameSize(width, height))
+            return false;
+        if (d3d11Frame) {
+            if (!decoded->data[0] || !decoded->hw_frames_ctx ||
+                (width & 1) || (height & 1))
+                return false;
+        } else if ((format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) ||
             !decoded->data[0] || !decoded->data[1] || !decoded->data[2] ||
             decoded->linesize[0] < width || decoded->linesize[1] < chromaWidth ||
-            decoded->linesize[2] < chromaWidth)
+            decoded->linesize[2] < chromaWidth) {
             return false;
+        }
 
-        // This view points into the current AVFrame. The worker does not unref
-        // that frame until the UI acknowledges presentation below.
+        // The view references the current AVFrame until the UI acknowledges
+        // that its CPU copy or GPU draw commands have been submitted.
         VideoFrameView& output = currentFrameView_;
         output.width = width;
         output.height = height;
+        output.d3d11 = d3d11Frame;
+        output.d3d11Texture = d3d11Frame ? decoded->data[0] : nullptr;
+        output.d3d11ArraySlice = d3d11Frame
+            ? static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(decoded->data[1]))
+            : 0;
         output.timestampValid = pts != AV_NOPTS_VALUE && stream->time_base.num > 0 && stream->time_base.den > 0;
         if (output.timestampValid) {
             output.pts = pts;
@@ -230,10 +335,15 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
         output.bt709 = decoded->colorspace == AVCOL_SPC_BT709 ||
             (decoded->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
         for (int plane = 0; plane < 3; ++plane) {
-            if (decoded->linesize[plane] <= 0)
-                return false;
-            output.planes[plane] = decoded->data[plane];
-            output.strides[plane] = decoded->linesize[plane];
+            if (d3d11Frame) {
+                output.planes[plane] = nullptr;
+                output.strides[plane] = 0;
+            } else {
+                if (decoded->linesize[plane] <= 0)
+                    return false;
+                output.planes[plane] = decoded->data[plane];
+                output.strides[plane] = decoded->linesize[plane];
+            }
         }
 
         // The first displayable frame is ready without an intermediate CPU copy.
@@ -283,6 +393,7 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
         positionSeconds_.store(displayedSeconds);
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            framePresentationFailed_ = false;
             waitingForFrame_ = true;
         }
 
@@ -294,7 +405,9 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
 
         std::unique_lock<std::mutex> lock(mutex_);
         condition_.wait(lock, [&] { return stopping_.load() || !waitingForFrame_; });
-        return !stopping_.load();
+        const bool presented = !framePresentationFailed_;
+        framePresentationFailed_ = false;
+        return !stopping_.load() && presented;
     };
 
     auto drainDecoder = [&](bool& reachedEof) -> bool {
@@ -347,7 +460,7 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
 
     // Flush only after all input packets have been submitted. If the decoder
     // asks for output to be drained first, retry the null flush packet.
-    if (!stopping_.load()) {
+    if (keepGoing && !stopping_.load()) {
         bool flushAccepted = false;
         while (!stopping_.load() && !flushAccepted) {
             const int flushResult = avcodec_send_packet(codec, nullptr);

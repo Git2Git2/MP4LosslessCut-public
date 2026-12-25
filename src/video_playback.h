@@ -9,6 +9,8 @@
 #include "media_probe.h"
 #include "playback_start_gate.h"
 
+class VideoRenderer;
+
 class VideoPlayback
 {
 public:
@@ -20,16 +22,16 @@ public:
     bool Start(const std::wstring& path, HWND notifyWindow, UINT frameMessage,
         const std::atomic<double>* audioClock,
         const std::atomic_bool* audioClockActive, double startSeconds,
-        PlaybackStartGate* startGate, std::wstring& error);
+        PlaybackStartGate* startGate, VideoRenderer* renderer, std::wstring& error);
     void TogglePause();
     void Stop();
-    void FramePresented();
+    void FramePresented(bool success = true);
     const VideoFrameView* PendingFrameView();
     double PositionSeconds() const { return positionSeconds_.load(); }
     void SetPositionSeconds(double seconds) { positionSeconds_.store(seconds); }
 
 private:
-    void Run(std::string utf8Path, double startSeconds);
+    void Run(std::string utf8Path, double startSeconds, VideoRenderer* renderer);
     std::thread worker_;
     HWND notifyWindow_ = nullptr;
     UINT frameMessage_ = 0;
@@ -39,6 +41,7 @@ private:
     std::condition_variable condition_;
     bool paused_ = false;
     bool waitingForFrame_ = false;
+    bool framePresentationFailed_ = false;
     VideoFrameView currentFrameView_;
     const std::atomic<double>* audioClock_ = nullptr;
     const std::atomic_bool* audioClockActive_ = nullptr;
