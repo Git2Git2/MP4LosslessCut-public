@@ -399,6 +399,7 @@ namespace
         CancelPlaybackStartup(window);
         g_playback.Stop();
         g_audioPlayback.Stop();
+        g_videoRenderer.TrimD3D11ViewCache();
         DiscardQueuedPlaybackMessages(window);
 
         g_playbackActive = false;
@@ -758,6 +759,7 @@ namespace
         CancelPlaybackStartup(window);
         g_playback.Stop();
         g_audioPlayback.Stop();
+        g_videoRenderer.TrimD3D11ViewCache();
         DiscardQueuedPlaybackMessages(window);
         g_playbackActive = false;
         g_playbackPaused = false;
