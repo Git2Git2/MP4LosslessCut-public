@@ -162,6 +162,9 @@ struct VideoRenderer::Impl
     size_t nextNv12CacheEntry = 0;
     ComPtr<ID3D11ShaderResourceView> activeNv12YView;
     ComPtr<ID3D11ShaderResourceView> activeNv12UvView;
+    ComPtr<ID3D11Texture2D> retainedNv12Texture;
+    ComPtr<ID3D11ShaderResourceView> retainedNv12YView;
+    ComPtr<ID3D11ShaderResourceView> retainedNv12UvView;
     bool nv12Frame = false;
     int frameWidth = 0;
     int frameHeight = 0;
@@ -344,6 +347,9 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
 
     impl_->activeNv12YView = entry->yView;
     impl_->activeNv12UvView = entry->uvView;
+    impl_->retainedNv12YView.Reset();
+    impl_->retainedNv12UvView.Reset();
+    impl_->retainedNv12Texture.Reset();
     impl_->nv12Frame = true;
     impl_->frameWidth = width;
     impl_->frameHeight = height;
@@ -492,6 +498,9 @@ bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
     impl_->nv12Frame = false;
     impl_->activeNv12YView.Reset();
     impl_->activeNv12UvView.Reset();
+    impl_->retainedNv12YView.Reset();
+    impl_->retainedNv12UvView.Reset();
+    impl_->retainedNv12Texture.Reset();
     const float constants[8] = {
         frame.fullRange ? 1.0f : 0.0f, frame.bt709 ? 1.0f : 0.0f, 0.0f, 0.0f,
         1.0f, 1.0f, 0.0f, 0.0f
@@ -522,6 +531,9 @@ void VideoRenderer::ReleaseFrameResources()
     impl_->vView.Reset();
     impl_->activeNv12YView.Reset();
     impl_->activeNv12UvView.Reset();
+    impl_->retainedNv12YView.Reset();
+    impl_->retainedNv12UvView.Reset();
+    impl_->retainedNv12Texture.Reset();
     for (auto& entry : impl_->nv12ViewCache) {
         entry.yView.Reset();
         entry.uvView.Reset();
@@ -539,11 +551,73 @@ void VideoRenderer::ReleaseFrameResources()
 void VideoRenderer::TrimD3D11ViewCache()
 {
     std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
+
+    Impl::Nv12ViewCacheEntry* activeEntry = nullptr;
     for (auto& entry : impl_->nv12ViewCache) {
         if (impl_->activeNv12YView && impl_->activeNv12UvView &&
             entry.yView.Get() == impl_->activeNv12YView.Get() &&
-            entry.uvView.Get() == impl_->activeNv12UvView.Get())
-            continue;
+            entry.uvView.Get() == impl_->activeNv12UvView.Get()) {
+            activeEntry = &entry;
+            break;
+        }
+    }
+
+    // D3D11VA decodes into one array texture containing many reference
+    // surfaces. Keep only the displayed slice when playback ends, otherwise
+    // holding one SRV would retain the entire decoder surface pool.
+    if (activeEntry && activeEntry->texture) {
+        D3D11_TEXTURE2D_DESC sourceDesc{};
+        activeEntry->texture->GetDesc(&sourceDesc);
+        if (sourceDesc.ArraySize > 1) {
+            D3D11_TEXTURE2D_DESC retainedDesc = sourceDesc;
+            retainedDesc.ArraySize = 1;
+            retainedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            retainedDesc.MiscFlags = 0;
+            retainedDesc.Usage = D3D11_USAGE_DEFAULT;
+            retainedDesc.CPUAccessFlags = 0;
+
+            ComPtr<ID3D11Texture2D> retainedTexture;
+            ComPtr<ID3D11ShaderResourceView> retainedYView;
+            ComPtr<ID3D11ShaderResourceView> retainedUvView;
+            HRESULT hr = impl_->device->CreateTexture2D(
+                &retainedDesc, nullptr, retainedTexture.GetAddressOf());
+            if (SUCCEEDED(hr) && retainedTexture) {
+                const UINT sourceSubresource = D3D11CalcSubresource(
+                    0, activeEntry->arraySlice, sourceDesc.MipLevels);
+                impl_->context->CopySubresourceRegion(
+                    retainedTexture.Get(), 0, 0, 0, 0,
+                    activeEntry->texture.Get(), sourceSubresource, nullptr);
+
+                D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
+                yDesc.Format = DXGI_FORMAT_R8_UNORM;
+                yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                yDesc.Texture2D.MostDetailedMip = 0;
+                yDesc.Texture2D.MipLevels = 1;
+                hr = impl_->device->CreateShaderResourceView(
+                    retainedTexture.Get(), &yDesc, retainedYView.GetAddressOf());
+
+                D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc{};
+                uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+                uvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                uvDesc.Texture2D.MostDetailedMip = 0;
+                uvDesc.Texture2D.MipLevels = 1;
+                if (SUCCEEDED(hr) && retainedYView) {
+                    hr = impl_->device->CreateShaderResourceView(
+                        retainedTexture.Get(), &uvDesc, retainedUvView.GetAddressOf());
+                }
+
+                if (SUCCEEDED(hr) && retainedYView && retainedUvView) {
+                    impl_->activeNv12YView = retainedYView;
+                    impl_->activeNv12UvView = retainedUvView;
+                    impl_->retainedNv12Texture = retainedTexture;
+                    impl_->retainedNv12YView = retainedYView;
+                    impl_->retainedNv12UvView = retainedUvView;
+                }
+            }
+        }
+    }
+
+    for (auto& entry : impl_->nv12ViewCache) {
         entry.yView.Reset();
         entry.uvView.Reset();
         entry.texture.Reset();
