@@ -88,19 +88,20 @@ Texture2D texU : register(t1);
 Texture2D texV : register(t2);
 Texture2D texUV : register(t3);
 SamplerState sampleLinear : register(s0);
-cbuffer ColorInfo : register(b0) { float4 flags; };
+cbuffer ColorInfo : register(b0) { float4 flags; float4 uvScale; };
 float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
 {
-    float y = texY.Sample(sampleLinear, uv).r;
+    float2 sampleUv = uv * uvScale.xy;
+    float y = texY.Sample(sampleLinear, sampleUv).r;
     float u;
     float v;
     if (flags.z > 0.5) {
-        float2 chroma = texUV.Sample(sampleLinear, uv).rg;
+        float2 chroma = texUV.Sample(sampleLinear, sampleUv).rg;
         u = chroma.r - 0.5;
         v = chroma.g - 0.5;
     } else {
-        u = texU.Sample(sampleLinear, uv).r - 0.5;
-        v = texV.Sample(sampleLinear, uv).r - 0.5;
+        u = texU.Sample(sampleLinear, sampleUv).r - 0.5;
+        v = texV.Sample(sampleLinear, sampleUv).r - 0.5;
     }
     if (flags.x < 0.5) {
         y = (y - 16.0 / 255.0) * (255.0 / 219.0);
@@ -257,7 +258,7 @@ bool VideoRenderer::Initialize(HWND window, std::wstring& error)
     }
 
     D3D11_BUFFER_DESC cb{};
-    cb.ByteWidth = 16;
+    cb.ByteWidth = 32;
     cb.Usage = D3D11_USAGE_DEFAULT;
     cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     if (FAILED(impl_->device->CreateBuffer(&cb, nullptr, &impl_->colorBuffer)) ||
@@ -275,7 +276,7 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
 {
     std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     if (!impl_->initialized || !impl_->videoSupportEnabled || !texture ||
-        !IsSupportedFrameSize(width, height) || (width & 1) || (height & 1)) {
+        !IsSupportedFrameSize(width, height)) {
         error = L"D3D11映像フレームを表示できません。";
         return false;
     }
@@ -286,6 +287,7 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
         arraySlice >= textureDesc.ArraySize ||
         textureDesc.Width < static_cast<UINT>(width) ||
         textureDesc.Height < static_cast<UINT>(height) ||
+        (textureDesc.Width & 1) || (textureDesc.Height & 1) ||
         (textureDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0) {
         error = L"D3D11映像テクスチャ形式が対応していません。";
         return false;
@@ -345,8 +347,12 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
     impl_->nv12Frame = true;
     impl_->frameWidth = width;
     impl_->frameHeight = height;
-    const float flags[4] = { fullRange ? 1.0f : 0.0f, bt709 ? 1.0f : 0.0f, 1.0f, 0.0f };
-    impl_->context->UpdateSubresource(impl_->colorBuffer.Get(), 0, nullptr, flags, 0, 0);
+    const float constants[8] = {
+        fullRange ? 1.0f : 0.0f, bt709 ? 1.0f : 0.0f, 1.0f, 0.0f,
+        static_cast<float>(width) / textureDesc.Width,
+        static_cast<float>(height) / textureDesc.Height, 0.0f, 0.0f
+    };
+    impl_->context->UpdateSubresource(impl_->colorBuffer.Get(), 0, nullptr, constants, 0, 0);
     Render();
     return true;
 }
@@ -486,8 +492,11 @@ bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
     impl_->nv12Frame = false;
     impl_->activeNv12YView.Reset();
     impl_->activeNv12UvView.Reset();
-    float flags[4] = { frame.fullRange ? 1.0f : 0.0f, frame.bt709 ? 1.0f : 0.0f, 0, 0 };
-    impl_->context->UpdateSubresource(impl_->colorBuffer.Get(), 0, nullptr, flags, 0, 0);
+    const float constants[8] = {
+        frame.fullRange ? 1.0f : 0.0f, frame.bt709 ? 1.0f : 0.0f, 0.0f, 0.0f,
+        1.0f, 1.0f, 0.0f, 0.0f
+    };
+    impl_->context->UpdateSubresource(impl_->colorBuffer.Get(), 0, nullptr, constants, 0, 0);
     Render();
     return true;
 }
@@ -525,6 +534,22 @@ void VideoRenderer::ReleaseFrameResources()
     impl_->frameWidth = 0;
     impl_->frameHeight = 0;
     Render();
+}
+
+void VideoRenderer::TrimD3D11ViewCache()
+{
+    std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
+    for (auto& entry : impl_->nv12ViewCache) {
+        if (impl_->activeNv12YView && impl_->activeNv12UvView &&
+            entry.yView.Get() == impl_->activeNv12YView.Get() &&
+            entry.uvView.Get() == impl_->activeNv12UvView.Get())
+            continue;
+        entry.yView.Reset();
+        entry.uvView.Reset();
+        entry.texture.Reset();
+        entry.arraySlice = 0;
+    }
+    impl_->nextNv12CacheEntry = 0;
 }
 
 void VideoRenderer::Resize()

@@ -21,6 +21,7 @@ public:
     void Resize();
     void ClearFrame();
     void ReleaseFrameResources();
+    void TrimD3D11ViewCache();
     void Render();
 
     // The device is owned by the renderer. Callers sharing it must AddRef

@@ -534,6 +534,7 @@ namespace
         CancelPlaybackStartup(window);
         g_playback.Stop();
         g_audioPlayback.Stop();
+        g_videoRenderer.TrimD3D11ViewCache();
         DiscardQueuedPlaybackMessages(window);
         g_playbackActive = false;
         g_playbackPaused = false;
@@ -635,6 +636,7 @@ namespace
         g_playback.Stop();
         DiscardQueuedPlaybackMessages(window);
         g_audioPlayback.Stop();
+        g_videoRenderer.TrimD3D11ViewCache();
         g_playbackStartGate.Reset();
         g_playback.SetPositionSeconds(startSeconds);
         if (!g_audioPlayback.Start(g_sourcePath, startSeconds,
@@ -1470,6 +1472,7 @@ namespace
             g_playbackPaused = false;
             UpdatePlaybackTimer(window);
             g_audioPlayback.Stop();
+            g_videoRenderer.TrimD3D11ViewCache();
             SetWindowTextW(g_playButton, L"再生");
             UpdateTimelineUi(finalSeconds);
             return 0;
