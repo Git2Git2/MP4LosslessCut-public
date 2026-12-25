@@ -551,7 +551,8 @@ void VideoRenderer::Render()
     impl_->context->OMSetRenderTargets(1, impl_->renderTarget.GetAddressOf(), nullptr);
     impl_->context->ClearRenderTargetView(impl_->renderTarget.Get(), clear);
 
-    if (impl_->yView && impl_->frameWidth > 0 && impl_->frameHeight > 0) {
+    if ((impl_->nv12Frame ? impl_->activeNv12YView.Get() != nullptr : impl_->yView.Get() != nullptr) &&
+        impl_->frameWidth > 0 && impl_->frameHeight > 0) {
         const float sourceAspect = static_cast<float>(impl_->frameWidth) / impl_->frameHeight;
         const float targetAspect = width / height;
         D3D11_VIEWPORT vp{};
