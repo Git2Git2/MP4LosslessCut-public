@@ -53,6 +53,8 @@ namespace
     constexpr UINT_PTR kUiTimerId = 1;
     constexpr UINT_PTR kNavigationRepeatTimerId = 2;
     constexpr UINT_PTR kSeekPreviewTimerId = 3;
+    constexpr UINT_PTR kSeekPreviewIdleTimerId = 5;
+    constexpr UINT kSeekPreviewIdleTimeoutMs = 15000;
     constexpr UINT_PTR kPlaybackStartupTimerId = 4;
     constexpr UINT kNavigationRepeatInitialDelayMs = 420;
     constexpr UINT kNavigationRepeatIntervalMs = 140;
@@ -678,6 +680,7 @@ namespace
     void StopSeekPreview(HWND window)
     {
         KillTimer(window, kSeekPreviewTimerId);
+        KillTimer(window, kSeekPreviewIdleTimerId);
         if (g_seekPreviewActive)
             g_seekPreviewWorker.Stop();
         g_seekPreviewActive = false;
@@ -743,6 +746,7 @@ namespace
     {
         if (g_seekPreviewActive) return true;
         if (!g_videoLoaded || g_sourcePath.empty()) return false;
+        KillTimer(window, kSeekPreviewIdleTimerId);
         g_seekOriginalSeconds = (std::clamp)(g_playback.PositionSeconds(),
             0.0, g_durationSeconds);
         g_seekResumePlayback = g_playbackActive && !g_playbackPaused;
@@ -872,6 +876,11 @@ namespace
             }
         } else {
             SetWindowTextW(g_playButton, wasPaused ? L"再開" : L"再生");
+            HWND window = GetParent(g_seekBar);
+            KillTimer(window, kSeekPreviewTimerId);
+            if (!SetTimer(window, kSeekPreviewIdleTimerId,
+                kSeekPreviewIdleTimeoutMs, nullptr))
+                StopSeekPreview(window);
         }
         UpdatePlaybackTimer(GetParent(g_seekBar));
         UpdateBoundaryUi();
@@ -1466,6 +1475,8 @@ namespace
                     code == TB_LINEUP || code == TB_LINEDOWN ||
                     code == TB_TOP || code == TB_BOTTOM;
                 if (thumbTrack) {
+                    KillTimer(window, kSeekPreviewIdleTimerId);
+                    SetTimer(window, kSeekPreviewTimerId, 80, nullptr);
                     const bool startPreview = !g_seekPreviewActive;
                     g_seekDragging = true;
                     g_seekCommitHandled = false;
@@ -1481,6 +1492,8 @@ namespace
                         }
                     }
                 } else if (discreteMove) {
+                    KillTimer(window, kSeekPreviewTimerId);
+                    KillTimer(window, kSeekPreviewIdleTimerId);
                     g_seekDragging = false;
                     if (!g_seekPreviewActive && !StartSeekPreview(window)) {
                         g_seekDragging = false;
@@ -1499,6 +1512,8 @@ namespace
                 if (code == TB_ENDTRACK)
                     g_seekCommitHandled = false;
                 if (commit && g_durationSeconds > 0.0 && !g_sourcePath.empty()) {
+                    KillTimer(window, kSeekPreviewTimerId);
+                    KillTimer(window, kSeekPreviewIdleTimerId);
                     g_seekDragging = false;
                     if (!g_seekPreviewActive && !StartSeekPreview(window)) {
                         g_seekDragging = false;
@@ -1522,6 +1537,12 @@ namespace
             }
             if (wParam == kSeekPreviewTimerId && g_seekDragging && g_seekPreviewActive) {
                 RequestSeekPreviewAtCurrentPosition();
+                return 0;
+            }
+            if (wParam == kSeekPreviewIdleTimerId) {
+                if (g_seekPreviewActive && !g_seekDragging &&
+                    !g_seekPreviewPendingCommit)
+                    StopSeekPreview(window);
                 return 0;
             }
             if (wParam == kNavigationRepeatTimerId && g_repeatHeld) {
