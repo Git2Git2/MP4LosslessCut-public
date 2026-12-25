@@ -5,6 +5,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -85,13 +86,22 @@ VSOut main(uint id : SV_VertexID)
 Texture2D texY : register(t0);
 Texture2D texU : register(t1);
 Texture2D texV : register(t2);
+Texture2D texUV : register(t3);
 SamplerState sampleLinear : register(s0);
 cbuffer ColorInfo : register(b0) { float4 flags; };
 float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
 {
     float y = texY.Sample(sampleLinear, uv).r;
-    float u = texU.Sample(sampleLinear, uv).r - 0.5;
-    float v = texV.Sample(sampleLinear, uv).r - 0.5;
+    float u;
+    float v;
+    if (flags.z > 0.5) {
+        float2 chroma = texUV.Sample(sampleLinear, uv).rg;
+        u = chroma.r - 0.5;
+        v = chroma.g - 0.5;
+    } else {
+        u = texU.Sample(sampleLinear, uv).r - 0.5;
+        v = texV.Sample(sampleLinear, uv).r - 0.5;
+    }
     if (flags.x < 0.5) {
         y = (y - 16.0 / 255.0) * (255.0 / 219.0);
         u *= 255.0 / 224.0;
@@ -141,6 +151,17 @@ struct VideoRenderer::Impl
     ComPtr<ID3D11Buffer> colorBuffer;
     ComPtr<ID3D11Texture2D> yTexture, uTexture, vTexture;
     ComPtr<ID3D11ShaderResourceView> yView, uView, vView;
+    struct Nv12ViewCacheEntry {
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11ShaderResourceView> yView;
+        ComPtr<ID3D11ShaderResourceView> uvView;
+        UINT arraySlice = 0;
+    };
+    std::array<Nv12ViewCacheEntry, 32> nv12ViewCache{};
+    size_t nextNv12CacheEntry = 0;
+    ComPtr<ID3D11ShaderResourceView> activeNv12YView;
+    ComPtr<ID3D11ShaderResourceView> activeNv12UvView;
+    bool nv12Frame = false;
     int frameWidth = 0;
     int frameHeight = 0;
     bool initialized = false;
@@ -245,6 +266,87 @@ bool VideoRenderer::Initialize(HWND window, std::wstring& error)
         return false;
     }
     impl_->initialized = true;
+    Render();
+    return true;
+}
+
+bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
+    int width, int height, bool fullRange, bool bt709, std::wstring& error)
+{
+    std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
+    if (!impl_->initialized || !impl_->videoSupportEnabled || !texture ||
+        !IsSupportedFrameSize(width, height) || (width & 1) || (height & 1)) {
+        error = L"D3D11映像フレームを表示できません。";
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC textureDesc{};
+    texture->GetDesc(&textureDesc);
+    if (textureDesc.Format != DXGI_FORMAT_NV12 ||
+        arraySlice >= textureDesc.ArraySize ||
+        textureDesc.Width < static_cast<UINT>(width) ||
+        textureDesc.Height < static_cast<UINT>(height) ||
+        (textureDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0) {
+        error = L"D3D11映像テクスチャ形式が対応していません。";
+        return false;
+    }
+
+    Impl::Nv12ViewCacheEntry* entry = nullptr;
+    for (auto& candidate : impl_->nv12ViewCache) {
+        if (candidate.texture.Get() == texture && candidate.arraySlice == arraySlice) {
+            entry = &candidate;
+            break;
+        }
+    }
+    if (!entry) {
+        entry = &impl_->nv12ViewCache[impl_->nextNv12CacheEntry];
+        impl_->nextNv12CacheEntry =
+            (impl_->nextNv12CacheEntry + 1) % impl_->nv12ViewCache.size();
+        entry->yView.Reset();
+        entry->uvView.Reset();
+        entry->texture.Reset();
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
+        yDesc.Format = DXGI_FORMAT_R8_UNORM;
+        yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        yDesc.Texture2DArray.MostDetailedMip = 0;
+        yDesc.Texture2DArray.MipLevels = 1;
+        yDesc.Texture2DArray.FirstArraySlice = arraySlice;
+        yDesc.Texture2DArray.ArraySize = 1;
+        HRESULT hr = impl_->device->CreateShaderResourceView(texture, &yDesc,
+            entry->yView.GetAddressOf());
+        if (FAILED(hr) || !entry->yView) {
+            entry->texture.Reset();
+            error = L"NV12映像のYプレーン表示用ビューを作成できません。";
+            return false;
+        }
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc{};
+        uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+        uvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        uvDesc.Texture2DArray.MostDetailedMip = 0;
+        uvDesc.Texture2DArray.MipLevels = 1;
+        uvDesc.Texture2DArray.FirstArraySlice = arraySlice;
+        uvDesc.Texture2DArray.ArraySize = 1;
+        hr = impl_->device->CreateShaderResourceView(texture, &uvDesc,
+            entry->uvView.GetAddressOf());
+        if (FAILED(hr) || !entry->uvView) {
+            entry->yView.Reset();
+            entry->texture.Reset();
+            error = L"NV12映像のUVプレーン表示用ビューを作成できません。";
+            return false;
+        }
+        entry->texture = texture;
+        entry->arraySlice = arraySlice;
+    }
+
+    impl_->activeNv12YView = entry->yView;
+    impl_->activeNv12UvView = entry->uvView;
+    impl_->nv12Frame = true;
+    impl_->frameWidth = width;
+    impl_->frameHeight = height;
+    const float flags[4] = { fullRange ? 1.0f : 0.0f, bt709 ? 1.0f : 0.0f, 1.0f, 0.0f };
+    impl_->context->UpdateSubresource(impl_->colorBuffer.Get(), 0, nullptr, flags, 0, 0);
     Render();
     return true;
 }
@@ -381,6 +483,9 @@ bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
         }
     }
 
+    impl_->nv12Frame = false;
+    impl_->activeNv12YView.Reset();
+    impl_->activeNv12UvView.Reset();
     float flags[4] = { frame.fullRange ? 1.0f : 0.0f, frame.bt709 ? 1.0f : 0.0f, 0, 0 };
     impl_->context->UpdateSubresource(impl_->colorBuffer.Get(), 0, nullptr, flags, 0, 0);
     Render();
@@ -400,12 +505,20 @@ void VideoRenderer::ReleaseFrameResources()
     std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     if (!impl_->initialized) return;
     if (impl_->context) {
-        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr };
-        impl_->context->PSSetShaderResources(0, 3, nullResources);
+        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr, nullptr };
+        impl_->context->PSSetShaderResources(0, 4, nullResources);
     }
     impl_->yView.Reset();
     impl_->uView.Reset();
     impl_->vView.Reset();
+    impl_->activeNv12YView.Reset();
+    impl_->activeNv12UvView.Reset();
+    for (auto& entry : impl_->nv12ViewCache) {
+        entry.yView.Reset();
+        entry.uvView.Reset();
+        entry.texture.Reset();
+    }
+    impl_->nv12Frame = false;
     impl_->yTexture.Reset();
     impl_->uTexture.Reset();
     impl_->vTexture.Reset();
@@ -455,8 +568,13 @@ void VideoRenderer::Render()
         impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         impl_->context->VSSetShader(impl_->vertexShader.Get(), nullptr, 0);
         impl_->context->PSSetShader(impl_->pixelShader.Get(), nullptr, 0);
-        ID3D11ShaderResourceView* resources[] = { impl_->yView.Get(), impl_->uView.Get(), impl_->vView.Get() };
-        impl_->context->PSSetShaderResources(0, 3, resources);
+        ID3D11ShaderResourceView* resources[] = {
+            impl_->nv12Frame ? impl_->activeNv12YView.Get() : impl_->yView.Get(),
+            impl_->nv12Frame ? nullptr : impl_->uView.Get(),
+            impl_->nv12Frame ? nullptr : impl_->vView.Get(),
+            impl_->nv12Frame ? impl_->activeNv12UvView.Get() : nullptr
+        };
+        impl_->context->PSSetShaderResources(0, 4, resources);
         impl_->context->PSSetSamplers(0, 1, impl_->sampler.GetAddressOf());
         impl_->context->PSSetConstantBuffers(0, 1, impl_->colorBuffer.GetAddressOf());
         impl_->context->Draw(3, 0);
