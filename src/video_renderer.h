@@ -1,6 +1,8 @@
 #pragma once
 #include <windows.h>
+#include <d3d11.h>
 #include <memory>
+#include <mutex>
 #include "media_probe.h"
 
 class VideoRenderer
@@ -18,6 +20,12 @@ public:
     void ClearFrame();
     void ReleaseFrameResources();
     void Render();
+
+    // The device is owned by the renderer. Callers sharing it must AddRef
+    // before storing it beyond the renderer's lifetime.
+    ID3D11Device* D3D11Device() const noexcept;
+    bool D3D11VideoSupportEnabled() const noexcept;
+    std::recursive_mutex& D3D11Mutex() noexcept;
 
 private:
     struct Impl;
