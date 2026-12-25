@@ -276,7 +276,7 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
             if (timeReached) break;
 
             std::unique_lock<std::mutex> lock(mutex_);
-            condition_.wait_for(lock, std::chrono::milliseconds(2),
+            condition_.wait_for(lock, std::chrono::milliseconds(5),
                 [&] { return stopping_.load() || paused_; });
         }
         if (stopping_.load()) return false;
