@@ -86,20 +86,24 @@ VSOut main(uint id : SV_VertexID)
 Texture2D texY : register(t0);
 Texture2D texU : register(t1);
 Texture2D texV : register(t2);
-Texture2D texUV : register(t3);
+Texture2DArray texYArray : register(t4);
+Texture2DArray texUVArray : register(t5);
 SamplerState sampleLinear : register(s0);
 cbuffer ColorInfo : register(b0) { float4 flags; float4 uvScale; };
 float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
 {
     float2 sampleUv = uv * uvScale.xy;
-    float y = texY.Sample(sampleLinear, sampleUv).r;
+    float y;
     float u;
     float v;
     if (flags.z > 0.5) {
-        float2 chroma = texUV.Sample(sampleLinear, sampleUv).rg;
+        float3 arrayUv = float3(sampleUv, 0.0);
+        y = texYArray.Sample(sampleLinear, arrayUv).r;
+        float2 chroma = texUVArray.Sample(sampleLinear, arrayUv).rg;
         u = chroma.r - 0.5;
         v = chroma.g - 0.5;
     } else {
+        y = texY.Sample(sampleLinear, sampleUv).r;
         u = texU.Sample(sampleLinear, sampleUv).r - 0.5;
         v = texV.Sample(sampleLinear, sampleUv).r - 0.5;
     }
@@ -523,8 +527,8 @@ void VideoRenderer::ReleaseFrameResources()
     std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     if (!impl_->initialized) return;
     if (impl_->context) {
-        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr, nullptr };
-        impl_->context->PSSetShaderResources(0, 4, nullResources);
+        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+        impl_->context->PSSetShaderResources(0, 6, nullResources);
     }
     impl_->yView.Reset();
     impl_->uView.Reset();
@@ -590,17 +594,21 @@ void VideoRenderer::TrimD3D11ViewCache()
 
                 D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
                 yDesc.Format = DXGI_FORMAT_R8_UNORM;
-                yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                yDesc.Texture2D.MostDetailedMip = 0;
-                yDesc.Texture2D.MipLevels = 1;
+                yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+                yDesc.Texture2DArray.MostDetailedMip = 0;
+                yDesc.Texture2DArray.MipLevels = 1;
+                yDesc.Texture2DArray.FirstArraySlice = 0;
+                yDesc.Texture2DArray.ArraySize = 1;
                 hr = impl_->device->CreateShaderResourceView(
                     retainedTexture.Get(), &yDesc, retainedYView.GetAddressOf());
 
                 D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc{};
                 uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
-                uvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                uvDesc.Texture2D.MostDetailedMip = 0;
-                uvDesc.Texture2D.MipLevels = 1;
+                uvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+                uvDesc.Texture2DArray.MostDetailedMip = 0;
+                uvDesc.Texture2DArray.MipLevels = 1;
+                uvDesc.Texture2DArray.FirstArraySlice = 0;
+                uvDesc.Texture2DArray.ArraySize = 1;
                 if (SUCCEEDED(hr) && retainedYView) {
                     hr = impl_->device->CreateShaderResourceView(
                         retainedTexture.Get(), &uvDesc, retainedUvView.GetAddressOf());
@@ -669,17 +677,19 @@ void VideoRenderer::Render()
         impl_->context->VSSetShader(impl_->vertexShader.Get(), nullptr, 0);
         impl_->context->PSSetShader(impl_->pixelShader.Get(), nullptr, 0);
         ID3D11ShaderResourceView* resources[] = {
-            impl_->nv12Frame ? impl_->activeNv12YView.Get() : impl_->yView.Get(),
+            impl_->nv12Frame ? nullptr : impl_->yView.Get(),
             impl_->nv12Frame ? nullptr : impl_->uView.Get(),
             impl_->nv12Frame ? nullptr : impl_->vView.Get(),
+            nullptr,
+            impl_->nv12Frame ? impl_->activeNv12YView.Get() : nullptr,
             impl_->nv12Frame ? impl_->activeNv12UvView.Get() : nullptr
         };
-        impl_->context->PSSetShaderResources(0, 4, resources);
+        impl_->context->PSSetShaderResources(0, 6, resources);
         impl_->context->PSSetSamplers(0, 1, impl_->sampler.GetAddressOf());
         impl_->context->PSSetConstantBuffers(0, 1, impl_->colorBuffer.GetAddressOf());
         impl_->context->Draw(3, 0);
-        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr, nullptr };
-        impl_->context->PSSetShaderResources(0, 4, nullResources);
+        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+        impl_->context->PSSetShaderResources(0, 6, nullResources);
     }
     impl_->swapChain->Present(1, 0);
 }
