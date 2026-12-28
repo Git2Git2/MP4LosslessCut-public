@@ -79,10 +79,6 @@ namespace
         return true;
     }
 
-    struct CodecOwner {
-        AVCodecContext* value = nullptr;
-        ~CodecOwner() { avcodec_free_context(&value); }
-    };
     struct PacketOwner {
         AVPacket* value = av_packet_alloc();
         ~PacketOwner() { av_packet_free(&value); }
@@ -175,7 +171,6 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                         format.Get()->streams[i]->discard = AVDISCARD_ALL;
                 }
                 const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
-                CodecOwner codec;
                 PacketOwner packet;
                 FrameOwner frame;
                 FrameOwner lastFrame;
@@ -184,15 +179,13 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                     lastFrame.value = av_frame_alloc();
                 if (!decoder) {
                     fail(L"この映像コーデックのデコーダーがありません。");
+                } else if (!packet.value || !frame.value ||
+                    (kind == NavigationKind::LastFrame && !lastFrame.value) ||
+                    format.PrepareDecoder(stream, decoder) < 0 ||
+                    format.OpenDecoder() < 0) {
+                    fail(L"フレーム移動用デコーダーを初期化できません。");
                 } else {
-                    codec.value = avcodec_alloc_context3(decoder);
-                    if (!codec.value || !packet.value || !frame.value ||
-                        (kind == NavigationKind::LastFrame && !lastFrame.value) ||
-                        avcodec_parameters_to_context(codec.value, stream->codecpar) < 0 ||
-                        avcodec_open2(codec.value, decoder, nullptr) < 0) {
-                        fail(L"フレーム移動用デコーダーを初期化できません。");
-                    } else {
-                        codec.value->pkt_timebase = stream->time_base;
+                    AVCodecContext* codec = format.GetDecoder();
                         const std::int64_t origin = stream->start_time != AV_NOPTS_VALUE
                             ? stream->start_time : 0;
                         const long double targetWide =
@@ -245,7 +238,7 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                                 AVSEEK_FLAG_BACKWARD) < 0) {
                                 fail(L"現在位置付近へ移動できませんでした。");
                             } else {
-                                avcodec_flush_buffers(codec.value);
+                                avcodec_flush_buffers(codec);
                                 bool selected = false;
                                 std::int64_t selectedUs = 0;
                                 const std::int64_t originUs = av_rescale_q(
@@ -310,7 +303,7 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                                 while (!cancelled_.load() && !stopDecoding &&
                                     (code = av_read_frame(format.Get(), packet.value)) >= 0) {
                                     if (packet.value->stream_index == videoIndex) {
-                                        const auto decoded = SubmitDecoderPacket(codec.value,
+                                        const auto decoded = SubmitDecoderPacket(codec,
                                             packet.value, frame.value,
                                             [&] { return cancelled_.load(); },
                                             inspectFrame);
@@ -328,7 +321,7 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
 
                                 if (!cancelled_.load() && !stopDecoding &&
                                     code == AVERROR_EOF) {
-                                    const auto flushed = FlushDecoder(codec.value, frame.value,
+                                    const auto flushed = FlushDecoder(codec, frame.value,
                                         [&] { return cancelled_.load(); }, inspectFrame);
                                     if (flushed.status == DecoderLoopStatus::Failed &&
                                         result->error.empty()) {
