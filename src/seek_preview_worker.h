@@ -34,7 +34,7 @@ public:
 
     bool Start(const std::wstring& path, HWND notifyWindow, UINT message,
         VideoRenderer* renderer, std::wstring& error);
-    void AcknowledgeFrame();
+    void AcknowledgeFrame(std::uint64_t serial);
     void Request(double seconds, std::uint64_t serial, bool interruptActive = false);
     void Stop();
 
@@ -56,4 +56,5 @@ private:
     UINT message_ = 0;
     VideoRenderer* renderer_ = nullptr;
     bool waitingForPresentation_ = false;
+    std::uint64_t waitingPresentationSerial_ = 0;
 };
