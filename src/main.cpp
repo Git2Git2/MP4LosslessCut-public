@@ -652,7 +652,6 @@ namespace
             CancelPlaybackStartup(window);
             g_playbackSession.Stop();
             DiscardQueuedPlaybackMessages(window);
-            g_playbackSession.Stop();
             g_playbackActive = false;
             g_playbackPaused = false;
             UpdatePlaybackTimer(window);
@@ -860,7 +859,6 @@ namespace
                 SetWindowTextW(g_playButton, L"一時停止");
             } else {
                 CancelPlaybackStartup(GetParent(g_seekBar));
-                g_playbackSession.Stop();
                 g_playbackSession.Stop();
                 DiscardQueuedPlaybackMessages(GetParent(g_seekBar));
                 SetWindowTextW(g_playButton, L"再生");
@@ -1097,7 +1095,6 @@ namespace
         CancelPlaybackStartup(window);
         g_playbackSession.Stop();
         g_playbackSession.SetPositionSeconds(0.0);
-        g_playbackSession.Stop();
         DiscardQueuedPlaybackMessages(window);
         g_playbackActive = false;
         g_playbackPaused = false;
