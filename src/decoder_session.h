@@ -3,6 +3,7 @@
 #include <string>
 
 extern "C" {
+#include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 }
 
@@ -18,8 +19,13 @@ public:
 
     int Open(const std::wstring& path, AVIOInterruptCB interrupt);
     int FindStreamInfo();
+    int PrepareDecoder(AVStream* stream, const AVCodec* decoder);
+    int OpenDecoder();
     AVFormatContext* Get() const noexcept { return format_; }
+    AVCodecContext* GetDecoder() const noexcept { return codec_; }
 
 private:
     AVFormatContext* format_ = nullptr;
+    const AVCodec* decoder_ = nullptr;
+    AVCodecContext* codec_ = nullptr;
 };
