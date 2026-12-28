@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <string>
 #include <thread>
+#include <condition_variable>
+#include <mutex>
 
 extern "C" {
 #include <libavcodec/codec_par.h>
@@ -37,6 +39,8 @@ private:
     std::thread worker_;
     std::atomic_bool stopping_{ false };
     std::atomic_bool paused_{ false };
+    std::mutex pauseMutex_;
+    std::condition_variable pauseCondition_;
     std::atomic<double> clockSeconds_{ 0.0 };
     std::atomic_bool clockActive_{ false };
     PlaybackStartGate* startGate_ = nullptr;
