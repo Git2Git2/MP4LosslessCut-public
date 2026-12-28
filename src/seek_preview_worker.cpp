@@ -190,11 +190,12 @@ void SeekPreviewWorker::Request(double seconds, std::uint64_t serial, bool inter
     condition_.notify_all();
 }
 
-void SeekPreviewWorker::AcknowledgeFrame()
+void SeekPreviewWorker::AcknowledgeFrame(std::uint64_t serial)
 {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        waitingForPresentation_ = false;
+        if (waitingForPresentation_ && waitingPresentationSerial_ == serial)
+            waitingForPresentation_ = false;
     }
     condition_.notify_all();
 }
@@ -408,12 +409,13 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
             if (raw->gpuFrame) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 waitingForPresentation_ = true;
+                waitingPresentationSerial_ = serial;
             }
             const bool awaitingPresentation = static_cast<bool>(raw->gpuFrame);
             if (!PostMessageW(notifyWindow_, message_, 0,
                 reinterpret_cast<LPARAM>(raw))) {
                 delete raw;
-                if (awaitingPresentation) AcknowledgeFrame();
+                if (awaitingPresentation) AcknowledgeFrame(serial);
                 return false;
             }
             if (awaitingPresentation) {
