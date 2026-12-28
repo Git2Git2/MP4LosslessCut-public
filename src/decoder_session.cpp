@@ -14,12 +14,15 @@ extern "C" {
 
 DecoderSession::~DecoderSession()
 {
+    avcodec_free_context(&codec_);
     if (format_)
         avformat_close_input(&format_);
 }
 
 int DecoderSession::Open(const std::wstring& path, AVIOInterruptCB interrupt)
 {
+    avcodec_free_context(&codec_);
+    decoder_ = nullptr;
     if (format_)
         avformat_close_input(&format_);
 
@@ -48,4 +51,33 @@ int DecoderSession::Open(const std::wstring& path, AVIOInterruptCB interrupt)
 int DecoderSession::FindStreamInfo()
 {
     return format_ ? avformat_find_stream_info(format_, nullptr) : AVERROR(EINVAL);
+}
+
+int DecoderSession::PrepareDecoder(AVStream* stream, const AVCodec* decoder)
+{
+    avcodec_free_context(&codec_);
+    decoder_ = nullptr;
+    if (!stream || !stream->codecpar || !decoder)
+        return AVERROR(EINVAL);
+
+    codec_ = avcodec_alloc_context3(decoder);
+    if (!codec_)
+        return AVERROR(ENOMEM);
+
+    const int result = avcodec_parameters_to_context(codec_, stream->codecpar);
+    if (result < 0) {
+        avcodec_free_context(&codec_);
+        return result;
+    }
+
+    decoder_ = decoder;
+    codec_->pkt_timebase = stream->time_base;
+    return 0;
+}
+
+int DecoderSession::OpenDecoder()
+{
+    if (!codec_ || !decoder_)
+        return AVERROR(EINVAL);
+    return avcodec_open2(codec_, decoder_, nullptr);
 }
