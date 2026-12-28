@@ -7,7 +7,6 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
@@ -22,24 +21,6 @@ extern "C" {
 
 namespace
 {
-    int InterruptVideoIo(void* opaque) noexcept
-    {
-        const auto* stopping = static_cast<const std::atomic_bool*>(opaque);
-        return stopping && stopping->load() ? 1 : 0;
-    }
-
-    std::string ToUtf8Path(const std::wstring& path)
-    {
-        const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (size <= 1) return {};
-        std::string result(static_cast<size_t>(size), '\0');
-        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, result.data(), size, nullptr, nullptr)) return {};
-        result.pop_back();
-        return result;
-    }
-
     void LockD3D11(void* opaque)
     {
         static_cast<std::recursive_mutex*>(opaque)->lock();
