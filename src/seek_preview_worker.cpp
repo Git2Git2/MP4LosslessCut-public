@@ -358,8 +358,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         const bool largeForwardJump = decoderPositionValid &&
             targetUs > cursorUs && targetUs - cursorUs > kForwardDecodeReuseLimitUs;
         if (!decoderPositionValid || targetUs < cursorUs || largeForwardJump) {
-            const int seekResult = av_seek_frame(format.Get(), videoIndex, targetTimestamp,
-                AVSEEK_FLAG_BACKWARD);
+            const int seekResult = format.SeekFrame(videoIndex, targetTimestamp, AVSEEK_FLAG_BACKWARD);
             if (seekResult < 0) {
                 if (!cancelActive_.load() && !stopping_.load())
                     PostPreviewFailure(notifyWindow_, message_, serial);
@@ -368,7 +367,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
                 decoderPositionValid = false;
                 continue;
             }
-            avcodec_flush_buffers(codec);
+            format.FlushDecoderBuffers();
             av_frame_unref(lastFrame);
             lastFrameUs = 0;
             haveLast = false;
