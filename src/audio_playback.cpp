@@ -347,6 +347,7 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
     struct StartupStatus
     {
         PlaybackStartGate* gate = nullptr;
+        PacketQueue* packets = nullptr;
         bool ready = false;
         ~StartupStatus()
         {
@@ -354,6 +355,8 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                 gate->audioAvailable.store(false);
                 if (!ready) gate->audioReady.store(true);
             }
+            if (packets)
+                packets->Close(true);
         }
         void MarkReady(bool hasAudio)
         {
@@ -363,7 +366,7 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
             }
             ready = true;
         }
-    } startup{ startGate_ };
+    } startup{ startGate_, packets };
 
     try {
     ComApartment apartment;
