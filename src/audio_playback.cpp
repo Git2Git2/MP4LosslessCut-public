@@ -290,12 +290,20 @@ bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
 
 void AudioPlayback::TogglePause()
 {
-    paused_.store(!paused_.load());
+    {
+        std::lock_guard<std::mutex> lock(pauseMutex_);
+        paused_.store(!paused_.load());
+    }
+    pauseCondition_.notify_all();
 }
 
 void AudioPlayback::RequestStop()
 {
-    stopping_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(pauseMutex_);
+        stopping_.store(true);
+    }
+    pauseCondition_.notify_all();
 }
 
 void AudioPlayback::Join()
@@ -437,7 +445,10 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                 audioClient->Stop();
                 clientPaused = true;
             }
-            WaitForSingleObject(audioEvent.value, 20);
+            std::unique_lock<std::mutex> lock(pauseMutex_);
+            pauseCondition_.wait(lock, [&] {
+                return stopping_.load() || !paused_.load();
+            });
             continue;
         }
         if (clientPaused) {
