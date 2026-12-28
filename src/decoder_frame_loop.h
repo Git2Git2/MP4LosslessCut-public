@@ -1,0 +1,88 @@
+#pragma once
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/error.h>
+}
+
+enum class DecoderLoopStatus
+{
+    Drained,
+    Stopped,
+    Failed
+};
+
+struct DecoderLoopResult
+{
+    DecoderLoopStatus status = DecoderLoopStatus::Drained;
+    int error = 0;
+};
+
+// Drain every available frame before submitting another compressed packet.
+// The callback owns frame interpretation; this helper always unreferences it.
+template <typename ShouldStop, typename OnFrame>
+DecoderLoopResult DrainDecoderFrames(AVCodecContext* codec, AVFrame* frame,
+    ShouldStop&& shouldStop, OnFrame&& onFrame)
+{
+    for (;;) {
+        if (shouldStop())
+            return { DecoderLoopStatus::Stopped, 0 };
+        const int result = avcodec_receive_frame(codec, frame);
+        if (result == AVERROR(EAGAIN) || result == AVERROR_EOF)
+            return { DecoderLoopStatus::Drained, result };
+        if (result < 0)
+            return { DecoderLoopStatus::Failed, result };
+        const bool keepGoing = onFrame(frame);
+        av_frame_unref(frame);
+        if (!keepGoing)
+            return { DecoderLoopStatus::Stopped, 0 };
+    }
+}
+
+template <typename ShouldStop, typename OnFrame>
+DecoderLoopResult SubmitDecoderPacket(AVCodecContext* codec, const AVPacket* packet,
+    AVFrame* frame, ShouldStop&& shouldStop, OnFrame&& onFrame)
+{
+    for (;;) {
+        if (shouldStop())
+            return { DecoderLoopStatus::Stopped, 0 };
+        const int sent = avcodec_send_packet(codec, packet);
+        if (sent == AVERROR(EAGAIN)) {
+            const auto drained = DrainDecoderFrames(codec, frame,
+                shouldStop, onFrame);
+            if (drained.status != DecoderLoopStatus::Drained)
+                return drained;
+            if (drained.error == AVERROR_EOF || drained.error == AVERROR(EAGAIN))
+                return { DecoderLoopStatus::Failed, AVERROR(EAGAIN) };
+            continue;
+        }
+        if (sent < 0)
+            return { DecoderLoopStatus::Failed, sent };
+        return DrainDecoderFrames(codec, frame, shouldStop, onFrame);
+    }
+}
+
+template <typename ShouldStop, typename OnFrame>
+DecoderLoopResult FlushDecoder(AVCodecContext* codec, AVFrame* frame,
+    ShouldStop&& shouldStop, OnFrame&& onFrame)
+{
+    for (;;) {
+        if (shouldStop())
+            return { DecoderLoopStatus::Stopped, 0 };
+        const int sent = avcodec_send_packet(codec, nullptr);
+        if (sent == AVERROR(EAGAIN)) {
+            const auto drained = DrainDecoderFrames(codec, frame,
+                shouldStop, onFrame);
+            if (drained.status != DecoderLoopStatus::Drained)
+                return drained;
+            if (drained.error == AVERROR_EOF)
+                return drained;
+            continue;
+        }
+        if (sent == AVERROR_EOF)
+            return { DecoderLoopStatus::Drained, sent };
+        if (sent < 0)
+            return { DecoderLoopStatus::Failed, sent };
+        return DrainDecoderFrames(codec, frame, shouldStop, onFrame);
+    }
+}
