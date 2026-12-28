@@ -4,6 +4,7 @@
 
 #include "video_playback.h"
 #include "video_renderer.h"
+#include "d3d11_device.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -21,39 +22,6 @@ extern "C" {
 
 namespace
 {
-    void LockD3D11(void* opaque)
-    {
-        static_cast<std::recursive_mutex*>(opaque)->lock();
-    }
-
-    void UnlockD3D11(void* opaque)
-    {
-        static_cast<std::recursive_mutex*>(opaque)->unlock();
-    }
-
-    AVBufferRef* CreateSharedD3D11Device(VideoRenderer* renderer)
-    {
-        if (!renderer || !renderer->D3D11VideoSupportEnabled() ||
-            !renderer->D3D11Device())
-            return nullptr;
-        AVBufferRef* reference = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
-        if (!reference) return nullptr;
-        auto* deviceContext = reinterpret_cast<AVHWDeviceContext*>(reference->data);
-        auto* d3dContext = static_cast<AVD3D11VADeviceContext*>(deviceContext->hwctx);
-        ID3D11Device* device = renderer->D3D11Device();
-        device->AddRef();
-        d3dContext->device = device;
-        d3dContext->lock = LockD3D11;
-        d3dContext->unlock = UnlockD3D11;
-        d3dContext->lock_ctx = &renderer->D3D11Mutex();
-        d3dContext->BindFlags |= D3D11_BIND_SHADER_RESOURCE;
-        if (av_hwdevice_ctx_init(reference) < 0) {
-            av_buffer_unref(&reference);
-            return nullptr;
-        }
-        return reference;
-    }
-
     bool HasD3D11DecoderConfig(const AVCodec* decoder)
     {
         if (!decoder) return false;
