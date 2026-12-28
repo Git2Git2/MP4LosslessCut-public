@@ -359,7 +359,6 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                             }
                         }
                     }
-                }
             }
         }
     }
