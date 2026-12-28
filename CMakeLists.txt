@@ -33,6 +33,7 @@ add_executable(MP4LosslessCut WIN32
     src/navigation_worker.cpp
     src/seek_preview_worker.cpp
     src/audio_playback.cpp
+    src/playback_session.cpp
 )
 
 if(MSVC)
