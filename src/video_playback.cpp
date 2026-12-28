@@ -257,7 +257,7 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         }
     }
     av_buffer_unref(&sharedD3D11Device);
-    if (!codecOpened || !codec || !packet || !frame) {
+    if (!codecOpened || !codec || !frame) {
         av_frame_free(&frame); avcodec_free_context(&codec);
         return;
     }
