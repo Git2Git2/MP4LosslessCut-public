@@ -5,10 +5,14 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 
 #include "media_probe.h"
+
+struct AVFrame;
+class VideoRenderer;
 
 struct SeekPreviewResult
 {
@@ -17,6 +21,7 @@ struct SeekPreviewResult
     bool workerFailed = false;
     double seconds = 0.0;
     VideoFrame frame;
+    std::shared_ptr<AVFrame> gpuFrame;
 };
 
 class SeekPreviewWorker
@@ -28,7 +33,8 @@ public:
     SeekPreviewWorker& operator=(const SeekPreviewWorker&) = delete;
 
     bool Start(const std::wstring& path, HWND notifyWindow, UINT message,
-        std::wstring& error);
+        VideoRenderer* renderer, std::wstring& error);
+    void AcknowledgeFrame();
     void Request(double seconds, std::uint64_t serial, bool interruptActive = false);
     void Stop();
 
@@ -48,4 +54,6 @@ private:
     std::uint64_t requestedSerial_ = 0;
     HWND notifyWindow_ = nullptr;
     UINT message_ = 0;
+    VideoRenderer* renderer_ = nullptr;
+    bool waitingForPresentation_ = false;
 };
