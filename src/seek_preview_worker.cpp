@@ -5,6 +5,7 @@
 #include "seek_preview_worker.h"
 #include "decoder_session.h"
 #include "decoder_frame_loop.h"
+#include "d3d11_device.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -109,6 +110,7 @@ namespace
     struct PreviewHardwareState
     {
         AVPixelFormat pixelFormat = AV_PIX_FMT_NONE;
+        bool sharedDevice = false;
     };
 
     AVPixelFormat SelectPreviewHardwareFormat(AVCodecContext* context,
@@ -143,11 +145,12 @@ namespace
 SeekPreviewWorker::~SeekPreviewWorker() { Stop(); }
 
 bool SeekPreviewWorker::Start(const std::wstring& path, HWND notifyWindow,
-    UINT message, std::wstring& error)
+    UINT message, VideoRenderer* renderer, std::wstring& error)
 {
     Stop();
     notifyWindow_ = notifyWindow;
     message_ = message;
+    renderer_ = renderer;
     stopping_.store(false);
     latestSerial_.store(0);
     cancelActive_.store(false);
@@ -155,6 +158,7 @@ bool SeekPreviewWorker::Start(const std::wstring& path, HWND notifyWindow,
         std::lock_guard<std::mutex> lock(mutex_);
         pending_ = false;
         requestActive_ = false;
+        waitingForPresentation_ = false;
         activeTargetSeconds_ = 0.0;
     }
     try {
@@ -183,7 +187,16 @@ void SeekPreviewWorker::Request(double seconds, std::uint64_t serial, bool inter
             (interruptActive || target < activeTargetSeconds_))
             cancelActive_.store(true);
     }
-    condition_.notify_one();
+    condition_.notify_all();
+}
+
+void SeekPreviewWorker::AcknowledgeFrame()
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        waitingForPresentation_ = false;
+    }
+    condition_.notify_all();
 }
 
 void SeekPreviewWorker::Stop()
@@ -194,6 +207,8 @@ void SeekPreviewWorker::Stop()
     std::lock_guard<std::mutex> lock(mutex_);
     pending_ = false;
     requestActive_ = false;
+    waitingForPresentation_ = false;
+    renderer_ = nullptr;
     notifyWindow_ = nullptr;
     message_ = 0;
 }
@@ -257,8 +272,11 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         if (config->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
             (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
             hardwareState.pixelFormat = config->pix_fmt;
-            if (av_hwdevice_ctx_create(&hardwareDevice, AV_HWDEVICE_TYPE_D3D11VA,
-                nullptr, nullptr, 0) < 0) {
+            hardwareDevice = CreateSharedD3D11Device(renderer_);
+            hardwareState.sharedDevice = hardwareDevice != nullptr;
+            if (!hardwareDevice &&
+                av_hwdevice_ctx_create(&hardwareDevice, AV_HWDEVICE_TYPE_D3D11VA,
+                    nullptr, nullptr, 0) < 0) {
                 hardwareState.pixelFormat = AV_PIX_FMT_NONE;
                 hardwareDevice = nullptr;
             }
@@ -349,6 +367,64 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         const std::int64_t targetUs = static_cast<std::int64_t>(targetWide);
         const std::int64_t targetTimestamp = origin +
             av_rescale_q(targetUs, AV_TIME_BASE_Q, stream->time_base);
+        const auto publishSelectedFrame = [&](const AVFrame* selectedFrame,
+            std::int64_t selectedUs) -> bool {
+            auto result = std::unique_ptr<SeekPreviewResult>(
+                new (std::nothrow) SeekPreviewResult());
+            if (!result) return false;
+            const bool gpuFrame = hardwareState.sharedDevice &&
+                selectedFrame && selectedFrame->format == hardwareState.pixelFormat &&
+                selectedFrame->format == AV_PIX_FMT_D3D11 &&
+                selectedFrame->data[0] && selectedFrame->hw_frames_ctx &&
+                IsSupportedFrameSize(selectedFrame->width, selectedFrame->height);
+            if (gpuFrame) {
+                AVFrame* held = av_frame_alloc();
+                if (!held || av_frame_ref(held, selectedFrame) < 0) {
+                    av_frame_free(&held);
+                    return false;
+                }
+                result->gpuFrame = std::shared_ptr<AVFrame>(held,
+                    [](AVFrame* value) { av_frame_free(&value); });
+                result->frame.width = selectedFrame->width;
+                result->frame.height = selectedFrame->height;
+                result->frame.fullRange = selectedFrame->color_range == AVCOL_RANGE_JPEG;
+                result->frame.bt709 = selectedFrame->colorspace == AVCOL_SPC_BT709 ||
+                    (selectedFrame->colorspace == AVCOL_SPC_UNSPECIFIED &&
+                        selectedFrame->height >= 720);
+            } else if (!CopyPreviewFrameForDecoder(
+                selectedFrame, transferFrame, hardwareState.pixelFormat, result->frame)) {
+                return false;
+            }
+            result->serial = serial;
+            result->seconds = static_cast<double>(selectedUs) / AV_TIME_BASE;
+            result->frame.pts = selectedFrame->best_effort_timestamp;
+            result->frame.timestampValid = result->frame.pts != AV_NOPTS_VALUE;
+            result->frame.timeBaseNum = stream->time_base.num;
+            result->frame.timeBaseDen = stream->time_base.den;
+            result->frame.seconds = result->seconds;
+            if (cancelActive_.load() || stopping_.load())
+                return true;
+            SeekPreviewResult* raw = result.release();
+            if (raw->gpuFrame) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                waitingForPresentation_ = true;
+            }
+            if (!PostMessageW(notifyWindow_, message_, 0,
+                reinterpret_cast<LPARAM>(raw))) {
+                delete raw;
+                if (raw && raw->gpuFrame) AcknowledgeFrame();
+                return false;
+            }
+            if (raw->gpuFrame) {
+                std::unique_lock<std::mutex> lock(mutex_);
+                condition_.wait(lock, [&] {
+                    return stopping_.load() || cancelActive_.load() ||
+                        !waitingForPresentation_;
+                });
+                waitingForPresentation_ = false;
+            }
+            return true;
+        };
         std::int64_t lastFrameUs = cursorUs;
         bool haveLast = decoderPositionValid;
 
@@ -373,25 +449,8 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
             haveLast = false;
             decoderPositionValid = false;
         } else if (targetUs == cursorUs && haveLast) {
-            auto result = std::unique_ptr<SeekPreviewResult>(
-                new (std::nothrow) SeekPreviewResult());
-            const bool copied = result && CopyPreviewFrameForDecoder(lastFrame, transferFrame, hardwareState.pixelFormat, result->frame);
-            if (copied) {
-                result->serial = serial;
-                result->seconds = static_cast<double>(cursorUs) / AV_TIME_BASE;
-                result->frame.pts = lastFrame->best_effort_timestamp;
-                result->frame.timestampValid = result->frame.pts != AV_NOPTS_VALUE;
-                result->frame.timeBaseNum = stream->time_base.num;
-                result->frame.timeBaseDen = stream->time_base.den;
-                result->frame.seconds = result->seconds;
-                if (!cancelActive_.load() && !stopping_.load()) {
-                    SeekPreviewResult* raw = result.release();
-                    if (!PostMessageW(notifyWindow_, message_, 0,
-                        reinterpret_cast<LPARAM>(raw)))
-                        delete raw;
-                }
-            }
-            if (!copied && !cancelActive_.load() && !stopping_.load())
+            const bool published = publishSelectedFrame(lastFrame, cursorUs);
+            if (!published && !cancelActive_.load() && !stopping_.load())
                 PostPreviewFailure(notifyWindow_, message_, serial);
             finishRequest();
             continue;
@@ -401,25 +460,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         bool frameProcessingFailed = false;
         const auto publishFrame = [&](const AVFrame* selectedFrame,
             std::int64_t selectedUs) -> bool {
-            auto result = std::unique_ptr<SeekPreviewResult>(
-                new (std::nothrow) SeekPreviewResult());
-            const bool copied = result && CopyPreviewFrameForDecoder(
-                selectedFrame, transferFrame, hardwareState.pixelFormat, result->frame);
-            if (!copied) return false;
-            result->serial = serial;
-            result->seconds = static_cast<double>(selectedUs) / AV_TIME_BASE;
-            result->frame.pts = selectedFrame->best_effort_timestamp;
-            result->frame.timestampValid = result->frame.pts != AV_NOPTS_VALUE;
-            result->frame.timeBaseNum = stream->time_base.num;
-            result->frame.timeBaseDen = stream->time_base.den;
-            result->frame.seconds = result->seconds;
-            if (!cancelActive_.load() && !stopping_.load()) {
-                SeekPreviewResult* raw = result.release();
-                if (!PostMessageW(notifyWindow_, message_, 0,
-                    reinterpret_cast<LPARAM>(raw)))
-                    delete raw;
-            }
-            return true;
+            return publishSelectedFrame(selectedFrame, selectedUs);
         };
         // One frame callback handles ordinary output and frames drained to
         // recover from send_packet(EAGAIN), keeping selection behavior identical.
@@ -489,24 +530,8 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         if (!found && reachedEof && !readFailed && haveLast &&
             !stopping_.load() && !cancelActive_.load() &&
             latestSerial_.load() == serial) {
-            auto result = std::unique_ptr<SeekPreviewResult>(
-                new (std::nothrow) SeekPreviewResult());
-            const bool copied = result && CopyPreviewFrameForDecoder(lastFrame, transferFrame, hardwareState.pixelFormat, result->frame);
-            if (copied) {
-                const std::int64_t pts = lastFrame->best_effort_timestamp;
-                result->serial = serial;
-                result->seconds = pts == AV_NOPTS_VALUE ? targetSeconds :
-                    static_cast<double>(lastFrameUs) / AV_TIME_BASE;
-                result->frame.pts = pts;
-                result->frame.timestampValid = pts != AV_NOPTS_VALUE;
-                result->frame.timeBaseNum = stream->time_base.num;
-                result->frame.timeBaseDen = stream->time_base.den;
-                result->frame.seconds = result->seconds;
-                SeekPreviewResult* raw = result.release();
-                if (!PostMessageW(notifyWindow_, message_, 0, reinterpret_cast<LPARAM>(raw)))
-                    delete raw;
+            if (publishSelectedFrame(lastFrame, lastFrameUs))
                 found = true;
-            }
         }
         if (!found && !cancelActive_.load() && !stopping_.load() &&
             latestSerial_.load() == serial)
