@@ -188,11 +188,12 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
         if (!packet.value)
             return;
 
-        std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
-        if (stopping_.load())
-            return;
+        {
+            std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+            if (stopping_.load())
+                return;
 
-        if (audioStream) {
+            if (audioStream) {
             std::wstring audioError;
             if (!audio_.Start(&audioPackets_, audioParameters.value,
                 audioStream->time_base,
@@ -222,7 +223,8 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
             audio_.Join();
             return;
         }
-        startup.completed = true;
+            startup.completed = true;
+        }
 
         // Queue limits are deliberately fixed and bounded. A single packet may
         // exceed the byte target when the queue is empty; it is never copied.
