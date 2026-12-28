@@ -220,6 +220,10 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
     bool audioClockWasActive = false;
     double lastAudioElapsed = 0.0;
     const double fallbackFrameSeconds = 1.0 / 30.0;
+    // Once startup reports no usable audio, the fallback clock cannot later
+    // switch to an audio clock. Only that stable case can sleep to a deadline.
+    const bool stableFallbackClock = !audioClock_ || !audioClockActive_ ||
+        (startGate_ && !startGate_->audioAvailable.load());
 
     auto deliver = [&](AVFrame* decoded) -> bool {
         const int64_t pts = decoded->best_effort_timestamp;
@@ -351,8 +355,17 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
             if (timeReached) break;
 
             std::unique_lock<std::mutex> lock(mutex_);
-            condition_.wait_for(lock, std::chrono::milliseconds(5),
-                [&] { return stopping_.load() || paused_; });
+            const auto interrupted = [&] { return stopping_.load() || paused_; };
+            if (!useAudioClock && stableFallbackClock) {
+                const auto deadline = fallbackStart +
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(targetSeconds));
+                condition_.wait_until(lock, deadline, interrupted);
+            } else {
+                // Keep short polling while an audio clock may start or may
+                // have ended, so clock-source transitions remain responsive.
+                condition_.wait_for(lock, std::chrono::milliseconds(5), interrupted);
+            }
         }
         if (stopping_.load()) return false;
         positionSeconds_.store(displayedSeconds);
