@@ -80,6 +80,8 @@ DecoderLoopResult FlushDecoder(AVCodecContext* codec, AVFrame* frame,
                 return drained;
             if (drained.error == AVERROR_EOF)
                 return drained;
+            if (drained.frames == 0)
+                return { DecoderLoopStatus::Failed, AVERROR(EAGAIN), 0 };
             continue;
         }
         if (sent == AVERROR_EOF)
