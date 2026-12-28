@@ -4,6 +4,7 @@
 
 #include "navigation_worker.h"
 #include "decoder_session.h"
+#include "decoder_frame_loop.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
