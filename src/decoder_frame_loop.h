@@ -61,7 +61,15 @@ DecoderLoopResult SubmitDecoderPacket(AVCodecContext* codec, const AVPacket* pac
         }
         if (sent < 0)
             return { DecoderLoopStatus::Failed, sent };
-        return DrainDecoderFrames(codec, frame, shouldStop, onFrame);
+
+        const auto drained = DrainDecoderFrames(codec, frame, shouldStop, onFrame);
+        if (drained.status != DecoderLoopStatus::Drained)
+            return drained;
+        // Once the flush packet is accepted, the decoder must reach EOF.
+        // EAGAIN here would leave delayed frames unaccounted for.
+        if (drained.error == AVERROR(EAGAIN))
+            return { DecoderLoopStatus::Failed, AVERROR(EAGAIN), drained.frames };
+        return drained;
     }
 }
 
