@@ -9,7 +9,6 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
 #include <libavutil/mem.h>
@@ -58,24 +57,6 @@ namespace
 
 namespace
 {
-    int InterruptAudioIo(void* opaque) noexcept
-    {
-        const auto* stopping = static_cast<const std::atomic_bool*>(opaque);
-        return stopping && stopping->load() ? 1 : 0;
-    }
-
-    std::string ToUtf8Path(const std::wstring& path)
-    {
-        const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (size <= 1) return {};
-        std::string result(static_cast<size_t>(size), '\0');
-        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, result.data(), size, nullptr, nullptr)) return {};
-        result.pop_back();
-        return result;
-    }
-
     struct ComApartment
     {
         HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -83,20 +64,10 @@ namespace
         bool Ready() const { return SUCCEEDED(result); }
     };
 
-    struct FormatOwner
-    {
-        AVFormatContext* value = nullptr;
-        ~FormatOwner() { if (value) avformat_close_input(&value); }
-    };
     struct CodecOwner
     {
         AVCodecContext* value = nullptr;
         ~CodecOwner() { avcodec_free_context(&value); }
-    };
-    struct PacketOwner
-    {
-        AVPacket* value = av_packet_alloc();
-        ~PacketOwner() { av_packet_free(&value); }
     };
     struct FrameOwner
     {
