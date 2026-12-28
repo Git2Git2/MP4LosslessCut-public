@@ -234,11 +234,10 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                             if (!result->error.empty()) {
                                 // A required timestamp (notably stream duration for
                                 // last-frame navigation) was unavailable.
-                            } else if (av_seek_frame(format.Get(), videoIndex, seekTimestamp,
-                                AVSEEK_FLAG_BACKWARD) < 0) {
+                            } else if (format.SeekFrame(videoIndex, seekTimestamp, AVSEEK_FLAG_BACKWARD) < 0) {
                                 fail(L"現在位置付近へ移動できませんでした。");
                             } else {
-                                avcodec_flush_buffers(codec);
+                                format.FlushDecoderBuffers();
                                 bool selected = false;
                                 std::int64_t selectedUs = 0;
                                 const std::int64_t originUs = av_rescale_q(
