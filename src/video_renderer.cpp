@@ -640,6 +640,7 @@ void VideoRenderer::TrimD3D11ViewCache()
         entry.yView.Reset();
         entry.uvView.Reset();
         entry.texture.Reset();
+        entry.textureDesc = {};
         entry.arraySlice = 0;
     }
     impl_->nextNv12CacheEntry = 0;
