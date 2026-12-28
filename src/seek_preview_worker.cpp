@@ -93,12 +93,6 @@ namespace
         return true;
     }
 
-    struct PreviewCodec
-    {
-        AVCodecContext* value = nullptr;
-        ~PreviewCodec() { avcodec_free_context(&value); }
-    };
-
     void PostPreviewFailure(HWND window, UINT message, std::uint64_t serial,
         bool workerFailed = false) noexcept
     {
@@ -250,7 +244,6 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
     const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
     if (!decoder) return;
 
-    PreviewCodec codec;
     PreviewHardwareState hardwareState;
     AVBufferRef* hardwareDevice = nullptr;
     struct HardwareDeviceCleanup
@@ -273,7 +266,6 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         }
     }
 
-    codec.value = avcodec_alloc_context3(decoder);
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     AVFrame* lastFrame = av_frame_alloc();
@@ -293,35 +285,32 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         }
     } avFrameCleanup{ packet, frame, lastFrame, transferFrame };
     bool decoderOpened = false;
-    if (codec.value &&
-        avcodec_parameters_to_context(codec.value, stream->codecpar) >= 0) {
-        codec.value->pkt_timebase = stream->time_base;
+    if (format.PrepareDecoder(stream, decoder) >= 0) {
+        AVCodecContext* codec = format.GetDecoder();
         // Avoid frame-thread pipeline latency when decoding a seek preview.
-        codec.value->thread_count = 4;
-        codec.value->thread_type = FF_THREAD_SLICE;
+        codec->thread_count = 4;
+        codec->thread_type = FF_THREAD_SLICE;
         if (hardwareDevice && hardwareState.pixelFormat != AV_PIX_FMT_NONE) {
-            codec.value->opaque = &hardwareState;
-            codec.value->get_format = SelectPreviewHardwareFormat;
-            codec.value->hw_device_ctx = av_buffer_ref(hardwareDevice);
+            codec->opaque = &hardwareState;
+            codec->get_format = SelectPreviewHardwareFormat;
+            codec->hw_device_ctx = av_buffer_ref(hardwareDevice);
         }
-        decoderOpened = avcodec_open2(codec.value, decoder, nullptr) >= 0;
+        decoderOpened = format.OpenDecoder() >= 0;
     }
     if (!decoderOpened && hardwareDevice) {
         // Hardware initialization is optional. Recreate a clean software
         // decoder when D3D11VA is unavailable for this stream or driver.
-        avcodec_free_context(&codec.value);
-        codec.value = avcodec_alloc_context3(decoder);
-        hardwareState.pixelFormat = AV_PIX_FMT_NONE;
-        if (codec.value &&
-            avcodec_parameters_to_context(codec.value, stream->codecpar) >= 0) {
-            codec.value->pkt_timebase = stream->time_base;
-            codec.value->thread_count = 4;
-            codec.value->thread_type = FF_THREAD_SLICE;
-            decoderOpened = avcodec_open2(codec.value, decoder, nullptr) >= 0;
+        if (format.PrepareDecoder(stream, decoder) >= 0) {
+            hardwareState.pixelFormat = AV_PIX_FMT_NONE;
+            AVCodecContext* codec = format.GetDecoder();
+            codec->thread_count = 4;
+            codec->thread_type = FF_THREAD_SLICE;
+            decoderOpened = format.OpenDecoder() >= 0;
         }
     }
     if (!decoderOpened || !packet || !frame || !lastFrame || !transferFrame)
         return;
+    AVCodecContext* codec = format.GetDecoder();
     initialized = true;
     const std::int64_t origin = stream->start_time != AV_NOPTS_VALUE
         ? stream->start_time : 0;
@@ -379,7 +368,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
                 decoderPositionValid = false;
                 continue;
             }
-            avcodec_flush_buffers(codec.value);
+            avcodec_flush_buffers(codec);
             av_frame_unref(lastFrame);
             lastFrameUs = 0;
             haveLast = false;
@@ -480,7 +469,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
             readResult = av_read_frame(format.Get(), packet);
             if (readResult < 0) break;
             if (packet->stream_index == videoIndex) {
-                const auto decoded = SubmitDecoderPacket(codec.value, packet, frame,
+                const auto decoded = SubmitDecoderPacket(codec, packet, frame,
                     [&] { return stopping_.load() || cancelActive_.load(); },
                     processFrame);
                 if (decoded.status == DecoderLoopStatus::Failed ||
@@ -497,7 +486,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
             !stopping_.load() && !cancelActive_.load();
         if (!found && reachedEof && !stopDecode &&
             !stopping_.load() && !cancelActive_.load()) {
-            const auto flushed = FlushDecoder(codec.value, frame,
+            const auto flushed = FlushDecoder(codec, frame,
                 [&] { return stopping_.load() || cancelActive_.load(); },
                 processFrame);
             if (flushed.status == DecoderLoopStatus::Failed)
