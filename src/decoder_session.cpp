@@ -81,3 +81,15 @@ int DecoderSession::OpenDecoder()
         return AVERROR(EINVAL);
     return avcodec_open2(codec_, decoder_, nullptr);
 }
+
+int DecoderSession::SeekFrame(int streamIndex, std::int64_t timestamp, int flags)
+{
+    return format_ ? av_seek_frame(format_, streamIndex, timestamp, flags)
+        : AVERROR(EINVAL);
+}
+
+void DecoderSession::FlushDecoderBuffers() noexcept
+{
+    if (codec_)
+        avcodec_flush_buffers(codec_);
+}
