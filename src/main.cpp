@@ -18,6 +18,7 @@ extern "C"
 {
 #include <libavutil/log.h>
 #include <libavutil/frame.h>
+#include <libavutil/pixfmt.h>
 }
 
 #include <algorithm>
