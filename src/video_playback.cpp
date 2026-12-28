@@ -251,8 +251,9 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                 return true;
         }
         av_frame_unref(displayFrame);
-        if (av_frame_ref(displayFrame, decoded) < 0)
-            return false;
+        // Transfer the decoded frame's references instead of duplicating them.
+        // The decoder frame is empty afterward and is safe to unref in drainDecoder.
+        av_frame_move_ref(displayFrame, decoded);
         decoded = displayFrame;
 
         const auto format = static_cast<AVPixelFormat>(decoded->format);
