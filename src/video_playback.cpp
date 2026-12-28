@@ -145,7 +145,6 @@ void VideoPlayback::RequestStop()
 {
     stopping_.store(true);
     condition_.notify_all();
-    if (packets_) packets_->Close(true);
 }
 
 void VideoPlayback::Join()
@@ -161,6 +160,7 @@ void VideoPlayback::Join()
 
 void VideoPlayback::Stop()
 {
+    if (packets_) packets_->Close(true);
     RequestStop();
     Join();
 }
