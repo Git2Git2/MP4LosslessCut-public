@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include "navigation_worker.h"
+#include "decoder_session.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -29,29 +30,6 @@ namespace
     {
         const auto* cancelled = static_cast<std::atomic_bool*>(opaque);
         return cancelled && cancelled->load() ? 1 : 0;
-    }
-
-    int OpenInputInterruptible(AVFormatContext** context, const char* path,
-        std::atomic_bool* cancelled)
-    {
-        *context = avformat_alloc_context();
-        if (!*context)
-            return AVERROR(ENOMEM);
-        (*context)->interrupt_callback.callback = InterruptAvio;
-        (*context)->interrupt_callback.opaque = cancelled;
-        return avformat_open_input(context, path, nullptr, nullptr);
-    }
-
-    std::string ToUtf8Path(const std::wstring& path)
-    {
-        const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (size <= 1) return {};
-        std::string result(static_cast<size_t>(size), '\0');
-        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, result.data(), size, nullptr, nullptr)) return {};
-        result.pop_back();
-        return result;
     }
 
     std::wstring AvError(int code)
@@ -100,10 +78,6 @@ namespace
         return true;
     }
 
-    struct FormatOwner {
-        AVFormatContext* value = nullptr;
-        ~FormatOwner() { if (value) avformat_close_input(&value); }
-    };
     struct CodecOwner {
         AVCodecContext* value = nullptr;
         ~CodecOwner() { avcodec_free_context(&value); }
@@ -179,28 +153,25 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
         result->error = message;
     };
 
-    const std::string utf8 = ToUtf8Path(path);
-    if (utf8.empty()) {
-        fail(L"動画ファイルのパスを変換できません。");
-    } else {
-        FormatOwner format;
-        int code = OpenInputInterruptible(&format.value, utf8.c_str(), &cancelled_);
+    {
+        DecoderSession format;
+        int code = format.Open(path, AVIOInterruptCB{ InterruptAvio, &cancelled_ });
         if (code < 0) {
             fail(L"フレーム移動用に動画を開けません: " + AvError(code));
-        } else if ((code = avformat_find_stream_info(format.value, nullptr)) < 0) {
+        } else if ((code = format.FindStreamInfo()) < 0) {
             fail(L"動画情報を読み取れません: " + AvError(code));
         } else if (cancelled_.load()) {
             fail(L"フレーム移動はキャンセルされました。");
         } else {
             const int videoIndex = av_find_best_stream(
-                format.value, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+                format.Get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
             if (videoIndex < 0) {
                 fail(L"映像ストリームが見つかりません。");
             } else {
-                AVStream* stream = format.value->streams[videoIndex];
-                for (unsigned int i = 0; i < format.value->nb_streams; ++i) {
-                    if (format.value->streams[i] && static_cast<int>(i) != videoIndex)
-                        format.value->streams[i]->discard = AVDISCARD_ALL;
+                AVStream* stream = format.Get()->streams[videoIndex];
+                for (unsigned int i = 0; i < format.Get()->nb_streams; ++i) {
+                    if (format.Get()->streams[i] && static_cast<int>(i) != videoIndex)
+                        format.Get()->streams[i]->discard = AVDISCARD_ALL;
                 }
                 const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
                 CodecOwner codec;
@@ -269,7 +240,7 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                             if (!result->error.empty()) {
                                 // A required timestamp (notably stream duration for
                                 // last-frame navigation) was unavailable.
-                            } else if (av_seek_frame(format.value, videoIndex, seekTimestamp,
+                            } else if (av_seek_frame(format.Get(), videoIndex, seekTimestamp,
                                 AVSEEK_FLAG_BACKWARD) < 0) {
                                 fail(L"現在位置付近へ移動できませんでした。");
                             } else {
@@ -336,7 +307,7 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
 
                                 bool stopDecoding = false;
                                 while (!cancelled_.load() && !stopDecoding &&
-                                    (code = av_read_frame(format.value, packet.value)) >= 0) {
+                                    (code = av_read_frame(format.Get(), packet.value)) >= 0) {
                                     if (packet.value->stream_index == videoIndex) {
                                         const int send = avcodec_send_packet(codec.value, packet.value);
                                         if (send == AVERROR(EAGAIN)) {

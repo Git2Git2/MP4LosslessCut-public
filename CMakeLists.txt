@@ -30,6 +30,7 @@ add_executable(MP4LosslessCut WIN32
     src/nal_inspector.cpp
     src/video_renderer.cpp
     src/video_playback.cpp
+    src/decoder_session.cpp
     src/navigation_worker.cpp
     src/seek_preview_worker.cpp
     src/audio_playback.cpp

@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include "seek_preview_worker.h"
+#include "decoder_session.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -37,18 +38,6 @@ namespace
         if (context->cancelActive && context->cancelActive->load())
             return 1;
         return 0;
-    }
-
-    std::string ToUtf8(const std::wstring& path)
-    {
-        const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (size <= 1) return {};
-        std::string result(static_cast<size_t>(size), '\0');
-        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, result.data(), size, nullptr, nullptr)) return {};
-        result.pop_back();
-        return result;
     }
 
     bool CopyPreviewFrame(const AVFrame* source, VideoFrame& output)
@@ -103,11 +92,6 @@ namespace
         return true;
     }
 
-    struct PreviewFormat
-    {
-        AVFormatContext* value = nullptr;
-        ~PreviewFormat() { if (value) avformat_close_input(&value); }
-    };
     struct PreviewCodec
     {
         AVCodecContext* value = nullptr;
@@ -245,28 +229,21 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
                 PostPreviewFailure(window, message, latestSerial.load(), true);
         }
     } initializationGuard{ initialized, stopping_, latestSerial_, notifyWindow_, message_ };
-    const std::string utf8 = ToUtf8(path);
-    if (utf8.empty()) return;
-
-    PreviewFormat format;
-    format.value = avformat_alloc_context();
-    if (!format.value) return;
+    DecoderSession format;
     PreviewInterruptContext interruptContext;
     interruptContext.stopping = &stopping_;
     interruptContext.cancelActive = &cancelActive_;
-    format.value->interrupt_callback.callback = InterruptPreviewIo;
-    format.value->interrupt_callback.opaque = &interruptContext;
-    if (avformat_open_input(&format.value, utf8.c_str(), nullptr, nullptr) < 0 ||
-        stopping_.load() || avformat_find_stream_info(format.value, nullptr) < 0)
+    if (format.Open(path, AVIOInterruptCB{ InterruptPreviewIo, &interruptContext }) < 0 ||
+        stopping_.load() || format.FindStreamInfo() < 0)
         return;
 
     const int videoIndex = av_find_best_stream(
-        format.value, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        format.Get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (videoIndex < 0) return;
-    AVStream* stream = format.value->streams[videoIndex];
-    for (unsigned int i = 0; i < format.value->nb_streams; ++i) {
-        if (format.value->streams[i] && static_cast<int>(i) != videoIndex)
-            format.value->streams[i]->discard = AVDISCARD_ALL;
+    AVStream* stream = format.Get()->streams[videoIndex];
+    for (unsigned int i = 0; i < format.Get()->nb_streams; ++i) {
+        if (format.Get()->streams[i] && static_cast<int>(i) != videoIndex)
+            format.Get()->streams[i]->discard = AVDISCARD_ALL;
     }
     const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
     if (!decoder) return;
@@ -390,7 +367,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         const bool largeForwardJump = decoderPositionValid &&
             targetUs > cursorUs && targetUs - cursorUs > kForwardDecodeReuseLimitUs;
         if (!decoderPositionValid || targetUs < cursorUs || largeForwardJump) {
-            const int seekResult = av_seek_frame(format.value, videoIndex, targetTimestamp,
+            const int seekResult = av_seek_frame(format.Get(), videoIndex, targetTimestamp,
                 AVSEEK_FLAG_BACKWARD);
             if (seekResult < 0) {
                 if (!cancelActive_.load() && !stopping_.load())
@@ -433,7 +410,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
 
         int readResult = 0;
         while (!stopping_.load() && !cancelActive_.load()) {
-            readResult = av_read_frame(format.value, packet);
+            readResult = av_read_frame(format.Get(), packet);
             if (readResult < 0)
                 break;
             bool stopDecode = false;
