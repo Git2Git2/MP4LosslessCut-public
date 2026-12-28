@@ -21,6 +21,8 @@ public:
     int FindStreamInfo();
     int PrepareDecoder(AVStream* stream, const AVCodec* decoder);
     int OpenDecoder();
+    int SeekFrame(int streamIndex, std::int64_t timestamp, int flags);
+    void FlushDecoderBuffers() noexcept;
     AVFormatContext* Get() const noexcept { return format_; }
     AVCodecContext* GetDecoder() const noexcept { return codec_; }
 
