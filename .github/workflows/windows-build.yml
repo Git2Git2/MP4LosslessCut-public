@@ -7,6 +7,9 @@ on:
       - d3d11va-native-playback
       - shared-demux-implementation
       - shared-preview-navigation
+  pull_request:
+    branches:
+      - d3d11va-native-playback
   workflow_dispatch:
 
 concurrency:
