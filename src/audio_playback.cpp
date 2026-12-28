@@ -173,6 +173,14 @@ namespace
             if (bytes > (std::numeric_limits<size_t>::max)() - queued)
                 return false;
             const size_t needed = queued + bytes;
+            if (needed <= capacity_) {
+                if (queued > 0)
+                    std::memmove(data_.get(), data_.get() + offset_, queued);
+                size_ = queued;
+                offset_ = 0;
+                destination = data_.get() + size_;
+                return true;
+            }
             size_t newCapacity = capacity_ ? capacity_ : 4096;
             while (newCapacity < needed) {
                 if (newCapacity > (std::numeric_limits<size_t>::max)() / 2) {
