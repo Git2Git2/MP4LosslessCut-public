@@ -99,3 +99,57 @@ DecoderLoopResult FlushDecoder(AVCodecContext* codec, AVFrame* frame,
         return drained;
     }
 }
+
+
+extern "C" {
+#include <libavformat/avformat.h>
+}
+
+enum class VideoPacketLoopStatus
+{
+    EndOfFile,
+    Stopped,
+    Failed
+};
+
+struct VideoPacketLoopResult
+{
+    VideoPacketLoopStatus status = VideoPacketLoopStatus::Stopped;
+    int error = 0;
+    bool decoderFailure = false;
+};
+
+// Owns each packet from av_read_frame until it has been submitted or skipped.
+// The caller decides when a completed packet is sufficient to stop scanning.
+template <typename ShouldStop, typename ShouldStopAfterPacket, typename OnFrame>
+VideoPacketLoopResult DecodeVideoPackets(AVFormatContext* format, int videoStreamIndex,
+    AVCodecContext* codec, AVPacket* packet, AVFrame* frame,
+    ShouldStop&& shouldStop, ShouldStopAfterPacket&& shouldStopAfterPacket,
+    OnFrame&& onFrame)
+{
+    for (;;) {
+        if (shouldStop())
+            return { VideoPacketLoopStatus::Stopped, 0, false };
+
+        const int readResult = av_read_frame(format, packet);
+        if (readResult == AVERROR_EOF)
+            return { VideoPacketLoopStatus::EndOfFile, readResult, false };
+        if (readResult < 0)
+            return { VideoPacketLoopStatus::Failed, readResult, false };
+
+        if (packet->stream_index == videoStreamIndex) {
+            const auto decoded = SubmitDecoderPacket(codec, packet, frame,
+                shouldStop, onFrame);
+            av_packet_unref(packet);
+            if (decoded.status == DecoderLoopStatus::Failed)
+                return { VideoPacketLoopStatus::Failed, decoded.error, true };
+            if (decoded.status == DecoderLoopStatus::Stopped)
+                return { VideoPacketLoopStatus::Stopped, 0, false };
+        } else {
+            av_packet_unref(packet);
+        }
+
+        if (shouldStopAfterPacket())
+            return { VideoPacketLoopStatus::Stopped, 0, false };
+    }
+}
