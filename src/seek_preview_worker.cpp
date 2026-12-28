@@ -373,11 +373,16 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
             auto result = std::unique_ptr<SeekPreviewResult>(
                 new (std::nothrow) SeekPreviewResult());
             if (!result) return false;
+            const auto* hwFrames = selectedFrame && selectedFrame->hw_frames_ctx
+                ? reinterpret_cast<const AVHWFramesContext*>(
+                    selectedFrame->hw_frames_ctx->data) : nullptr;
             const bool gpuFrame = hardwareState.sharedDevice &&
                 selectedFrame && selectedFrame->format == hardwareState.pixelFormat &&
                 selectedFrame->format == AV_PIX_FMT_D3D11 &&
-                selectedFrame->data[0] && selectedFrame->hw_frames_ctx &&
-                IsSupportedFrameSize(selectedFrame->width, selectedFrame->height);
+                selectedFrame->data[0] && hwFrames &&
+                hwFrames->sw_format == AV_PIX_FMT_NV12 &&
+                IsSupportedFrameSize(selectedFrame->width, selectedFrame->height) &&
+                !(selectedFrame->width & 1) && !(selectedFrame->height & 1);
             if (gpuFrame) {
                 AVFrame* held = av_frame_alloc();
                 if (!held || av_frame_ref(held, selectedFrame) < 0) {
