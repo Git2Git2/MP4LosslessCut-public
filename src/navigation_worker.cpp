@@ -309,35 +309,17 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                                 while (!cancelled_.load() && !stopDecoding &&
                                     (code = av_read_frame(format.Get(), packet.value)) >= 0) {
                                     if (packet.value->stream_index == videoIndex) {
-                                        const int send = avcodec_send_packet(codec.value, packet.value);
-                                        if (send == AVERROR(EAGAIN)) {
-                                            // Every accepted packet is drained below before the
-                                            // next packet is submitted. EAGAIN here would mean
-                                            // the decoder still has pending output; dropping this
-                                            // compressed packet could silently skip a frame.
-                                            fail(L"映像デコーダーの処理順序を確認できません。");
+                                        const auto decoded = SubmitDecoderPacket(codec.value,
+                                            packet.value, frame.value,
+                                            [&] { return cancelled_.load(); },
+                                            inspectFrame);
+                                        if (decoded.status == DecoderLoopStatus::Failed) {
+                                            fail(decoded.error == AVERROR(EAGAIN)
+                                                ? L"映像デコーダーの処理順序を確認できません。"
+                                                : L"映像パケットまたはフレームのデコードに失敗しました。");
                                             stopDecoding = true;
-                                        } else if (send < 0) {
-                                            fail(L"映像パケットをデコーダーへ渡せませんでした。");
+                                        } else if (decoded.status == DecoderLoopStatus::Stopped) {
                                             stopDecoding = true;
-                                        } else {
-                                            while (!cancelled_.load()) {
-                                                const int receive = avcodec_receive_frame(
-                                                    codec.value, frame.value);
-                                                if (receive == AVERROR(EAGAIN) ||
-                                                    receive == AVERROR_EOF) break;
-                                                if (receive < 0) {
-                                                    fail(L"映像フレームのデコードに失敗しました。");
-                                                    stopDecoding = true;
-                                                    break;
-                                                }
-                                                const bool keepGoing = inspectFrame(frame.value);
-                                                av_frame_unref(frame.value);
-                                                if (!keepGoing) {
-                                                    stopDecoding = true;
-                                                    break;
-                                                }
-                                            }
                                         }
                                     }
                                     av_packet_unref(packet.value);
@@ -345,22 +327,11 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
 
                                 if (!cancelled_.load() && !stopDecoding &&
                                     code == AVERROR_EOF) {
-                                    const int flush = avcodec_send_packet(codec.value, nullptr);
-                                    if (flush >= 0 || flush == AVERROR_EOF) {
-                                        while (!cancelled_.load()) {
-                                            const int receive = avcodec_receive_frame(
-                                                codec.value, frame.value);
-                                            if (receive == AVERROR_EOF ||
-                                                receive == AVERROR(EAGAIN)) break;
-                                            if (receive < 0) {
-                                                fail(L"映像デコーダーの終了処理に失敗しました。");
-                                                break;
-                                            }
-                                            if (!inspectFrame(frame.value)) break;
-                                            av_frame_unref(frame.value);
-                                        }
-                                    } else if (result->error.empty()) {
-                                        fail(L"映像デコーダーを終了できませんでした。");
+                                    const auto flushed = FlushDecoder(codec.value, frame.value,
+                                        [&] { return cancelled_.load(); }, inspectFrame);
+                                    if (flushed.status == DecoderLoopStatus::Failed &&
+                                        result->error.empty()) {
+                                        fail(L"映像デコーダーの終了処理に失敗しました。");
                                     }
                                 } else if (code < 0 && code != AVERROR_EOF &&
                                     !stopDecoding && result->error.empty()) {
