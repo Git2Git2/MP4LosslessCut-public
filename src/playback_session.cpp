@@ -221,6 +221,7 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                     startGate->videoFailed.store(true);
                     startGate->videoReady.store(true);
                 }
+                audioPackets_.Close(true);
                 audio_.RequestStop();
                 audio_.Join();
                 return;
