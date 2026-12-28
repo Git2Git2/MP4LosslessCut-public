@@ -292,6 +292,8 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (framePresentationFailed_)
+                return false;
             if (waitingForFrame_)
                 return true;
         }
