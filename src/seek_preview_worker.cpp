@@ -229,8 +229,9 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
                 PostPreviewFailure(window, message, latestSerial.load(), true);
         }
     } initializationGuard{ initialized, stopping_, latestSerial_, notifyWindow_, message_ };
-    DecoderSession format;
+    // The interrupt context must outlive AVFormatContext, which retains its pointer.
     PreviewInterruptContext interruptContext;
+    DecoderSession format;
     interruptContext.stopping = &stopping_;
     interruptContext.cancelActive = &cancelActive_;
     if (format.Open(path, AVIOInterruptCB{ InterruptPreviewIo, &interruptContext }) < 0 ||
