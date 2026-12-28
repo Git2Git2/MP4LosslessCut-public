@@ -16,6 +16,7 @@ struct DecoderLoopResult
 {
     DecoderLoopStatus status = DecoderLoopStatus::Drained;
     int error = 0;
+    unsigned int frames = 0;
 };
 
 // Drain every available frame before submitting another compressed packet.
@@ -24,18 +25,20 @@ template <typename ShouldStop, typename OnFrame>
 DecoderLoopResult DrainDecoderFrames(AVCodecContext* codec, AVFrame* frame,
     ShouldStop&& shouldStop, OnFrame&& onFrame)
 {
+    unsigned int frames = 0;
     for (;;) {
         if (shouldStop())
-            return { DecoderLoopStatus::Stopped, 0 };
+            return { DecoderLoopStatus::Stopped, 0, frames };
         const int result = avcodec_receive_frame(codec, frame);
         if (result == AVERROR(EAGAIN) || result == AVERROR_EOF)
-            return { DecoderLoopStatus::Drained, result };
+            return { DecoderLoopStatus::Drained, result, frames };
         if (result < 0)
-            return { DecoderLoopStatus::Failed, result };
+            return { DecoderLoopStatus::Failed, result, frames };
+        ++frames;
         const bool keepGoing = onFrame(frame);
         av_frame_unref(frame);
         if (!keepGoing)
-            return { DecoderLoopStatus::Stopped, 0 };
+            return { DecoderLoopStatus::Stopped, 0, frames };
     }
 }
 
@@ -52,7 +55,7 @@ DecoderLoopResult SubmitDecoderPacket(AVCodecContext* codec, const AVPacket* pac
                 shouldStop, onFrame);
             if (drained.status != DecoderLoopStatus::Drained)
                 return drained;
-            if (drained.error == AVERROR_EOF || drained.error == AVERROR(EAGAIN))
+            if (drained.frames == 0)
                 return { DecoderLoopStatus::Failed, AVERROR(EAGAIN) };
             continue;
         }
