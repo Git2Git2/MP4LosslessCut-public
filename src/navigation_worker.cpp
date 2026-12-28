@@ -298,37 +298,28 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                                     return true;
                                 };
 
-                                bool stopDecoding = false;
-                                while (!cancelled_.load() && !stopDecoding &&
-                                    (code = av_read_frame(format.Get(), packet.value)) >= 0) {
-                                    if (packet.value->stream_index == videoIndex) {
-                                        const auto decoded = SubmitDecoderPacket(codec,
-                                            packet.value, frame.value,
-                                            [&] { return cancelled_.load(); },
-                                            inspectFrame);
-                                        if (decoded.status == DecoderLoopStatus::Failed) {
-                                            fail(decoded.error == AVERROR(EAGAIN)
-                                                ? L"映像デコーダーの処理順序を確認できません。"
-                                                : L"映像パケットまたはフレームのデコードに失敗しました。");
-                                            stopDecoding = true;
-                                        } else if (decoded.status == DecoderLoopStatus::Stopped) {
-                                            stopDecoding = true;
-                                        }
-                                    }
-                                    av_packet_unref(packet.value);
+                                const auto packetLoop = DecodeVideoPackets(format.Get(),
+                                    videoIndex, codec, packet.value, frame.value,
+                                    [&] { return cancelled_.load(); },
+                                    [] { return false; }, inspectFrame);
+                                const bool stopDecoding =
+                                    packetLoop.status == VideoPacketLoopStatus::Stopped;
+                                if (packetLoop.decoderFailure) {
+                                    fail(packetLoop.error == AVERROR(EAGAIN)
+                                        ? L"映像デコーダーの処理順序を確認できません。"
+                                        : L"映像パケットまたはフレームのデコードに失敗しました。");
+                                } else if (packetLoop.status == VideoPacketLoopStatus::Failed) {
+                                    fail(L"映像パケットの読み込みに失敗しました。");
                                 }
 
-                                if (!cancelled_.load() && !stopDecoding &&
-                                    code == AVERROR_EOF) {
+                                if (!cancelled_.load() &&
+                                    packetLoop.status == VideoPacketLoopStatus::EndOfFile) {
                                     const auto flushed = FlushDecoder(codec, frame.value,
                                         [&] { return cancelled_.load(); }, inspectFrame);
                                     if (flushed.status == DecoderLoopStatus::Failed &&
                                         result->error.empty()) {
                                         fail(L"映像デコーダーの終了処理に失敗しました。");
                                     }
-                                } else if (code < 0 && code != AVERROR_EOF &&
-                                    !stopDecoding && result->error.empty()) {
-                                    fail(L"映像パケットの読み込みに失敗しました。");
                                 }
 
                                 if (!cancelled_.load() && kind == NavigationKind::LastFrame &&
