@@ -188,41 +188,43 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
         if (!packet.value)
             return;
 
+        bool audioEnabled = audioStream != nullptr;
         {
             std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
             if (stopping_.load())
                 return;
 
-            if (audioStream) {
-            std::wstring audioError;
-            if (!audio_.Start(&audioPackets_, audioParameters.value,
-                audioStream->time_base,
-                audioStream->start_time != AV_NOPTS_VALUE ? audioStream->start_time : 0,
-                startSeconds, startGate, audioError)) {
-                if (startGate) {
-                    startGate->audioAvailable.store(false);
-                    startGate->audioReady.store(true);
+            if (audioEnabled) {
+                std::wstring audioError;
+                if (!audio_.Start(&audioPackets_, audioParameters.value,
+                    audioStream->time_base,
+                    audioStream->start_time != AV_NOPTS_VALUE ? audioStream->start_time : 0,
+                    startSeconds, startGate, audioError)) {
+                    audioEnabled = false;
+                    if (startGate) {
+                        startGate->audioAvailable.store(false);
+                        startGate->audioReady.store(true);
+                    }
                 }
+            } else if (startGate) {
+                startGate->audioAvailable.store(false);
+                startGate->audioReady.store(true);
             }
-        } else if (startGate) {
-            startGate->audioAvailable.store(false);
-            startGate->audioReady.store(true);
-        }
 
-        std::wstring videoError;
-        if (!video_.Start(&videoPackets_, videoParameters.value,
-            videoStream->time_base,
-            videoStream->start_time != AV_NOPTS_VALUE ? videoStream->start_time : 0,
-            notifyWindow, frameMessage, audio_.ClockSource(),
-            audio_.ClockActiveSource(), startSeconds, startGate, renderer, videoError)) {
-            if (startGate) {
-                startGate->videoFailed.store(true);
-                startGate->videoReady.store(true);
+            std::wstring videoError;
+            if (!video_.Start(&videoPackets_, videoParameters.value,
+                videoStream->time_base,
+                videoStream->start_time != AV_NOPTS_VALUE ? videoStream->start_time : 0,
+                notifyWindow, frameMessage, audio_.ClockSource(),
+                audio_.ClockActiveSource(), startSeconds, startGate, renderer, videoError)) {
+                if (startGate) {
+                    startGate->videoFailed.store(true);
+                    startGate->videoReady.store(true);
+                }
+                audio_.RequestStop();
+                audio_.Join();
+                return;
             }
-            audio_.RequestStop();
-            audio_.Join();
-            return;
-        }
             startup.completed = true;
         }
 
@@ -243,8 +245,13 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
 
             bool queued = true;
             if (packet.value->stream_index == audioIndex) {
-                queued = audioPackets_.Push(packet.value, stopping_,
-                    kAudioQueueBytes, kAudioQueuePackets);
+                if (audioEnabled) {
+                    queued = audioPackets_.Push(packet.value, stopping_,
+                        kAudioQueueBytes, kAudioQueuePackets);
+                    if (!queued && startGate && startGate->audioReady.load() &&
+                        !startGate->audioAvailable.load())
+                        queued = true;
+                }
             } else if (packet.value->stream_index == videoIndex) {
                 queued = videoPackets_.Push(packet.value, stopping_,
                     kVideoQueueBytes, kVideoQueuePackets);
