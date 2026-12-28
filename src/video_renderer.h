@@ -31,6 +31,8 @@ public:
     std::recursive_mutex& D3D11Mutex() noexcept;
 
 private:
+    bool SetFrameLocked(const VideoFrameView& frame, std::wstring& error);
+    void RenderLocked();
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
