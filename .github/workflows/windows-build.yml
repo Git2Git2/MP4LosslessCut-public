@@ -6,6 +6,7 @@ on:
       - main
       - d3d11va-native-playback
       - shared-demux-implementation
+      - shared-preview-navigation
   workflow_dispatch:
 
 concurrency:
