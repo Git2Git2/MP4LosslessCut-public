@@ -296,7 +296,6 @@ void AudioPlayback::TogglePause()
 void AudioPlayback::RequestStop()
 {
     stopping_.store(true);
-    if (packets_) packets_->Close(true);
 }
 
 void AudioPlayback::Join()
@@ -308,6 +307,7 @@ void AudioPlayback::Join()
 
 void AudioPlayback::Stop()
 {
+    if (packets_) packets_->Close(true);
     RequestStop();
     Join();
 }
