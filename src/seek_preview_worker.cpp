@@ -159,6 +159,7 @@ bool SeekPreviewWorker::Start(const std::wstring& path, HWND notifyWindow,
         pending_ = false;
         requestActive_ = false;
         waitingForPresentation_ = false;
+        waitingPresentationSerial_ = 0;
         activeTargetSeconds_ = 0.0;
     }
     try {
@@ -209,6 +210,7 @@ void SeekPreviewWorker::Stop()
     pending_ = false;
     requestActive_ = false;
     waitingForPresentation_ = false;
+    waitingPresentationSerial_ = 0;
     renderer_ = nullptr;
     notifyWindow_ = nullptr;
     message_ = 0;
