@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - d3d11va-native-playback
+      - stable-build-fc8325d
   workflow_dispatch:
 
 concurrency:
