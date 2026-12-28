@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - d3d11va-native-playback
+      - shared-demux-implementation
   workflow_dispatch:
 
 concurrency:
