@@ -23,6 +23,7 @@ extern "C" {
 #include <cmath>
 #include <limits>
 #include <exception>
+#include <memory>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -149,10 +150,79 @@ namespace
         return true;
     }
 
+
+    class PendingAudioBuffer
+    {
+    public:
+        size_t Size() const noexcept { return size_; }
+        size_t Offset() const noexcept { return offset_; }
+        size_t QueuedBytes() const noexcept { return size_ - offset_; }
+        const uint8_t* Data() const noexcept { return data_.get(); }
+
+        bool PrepareAppend(size_t bytes, uint8_t*& destination)
+        {
+            if (bytes > (std::numeric_limits<size_t>::max)() - size_)
+                return false;
+            const size_t required = size_ + bytes;
+            if (required <= capacity_) {
+                destination = data_.get() + size_;
+                return true;
+            }
+
+            const size_t queued = QueuedBytes();
+            if (bytes > (std::numeric_limits<size_t>::max)() - queued)
+                return false;
+            const size_t needed = queued + bytes;
+            size_t newCapacity = capacity_ ? capacity_ : 4096;
+            while (newCapacity < needed) {
+                if (newCapacity > (std::numeric_limits<size_t>::max)() / 2) {
+                    newCapacity = needed;
+                    break;
+                }
+                newCapacity *= 2;
+            }
+
+            auto replacement = std::make_unique_for_overwrite<uint8_t[]>(newCapacity);
+            if (queued > 0)
+                std::memcpy(replacement.get(), data_.get() + offset_, queued);
+            data_ = std::move(replacement);
+            capacity_ = newCapacity;
+            size_ = queued;
+            offset_ = 0;
+            destination = data_.get() + size_;
+            return true;
+        }
+
+        void CommitAppend(size_t bytes) noexcept { size_ += bytes; }
+
+        void Consume(size_t bytes) noexcept
+        {
+            offset_ += bytes;
+            if (offset_ > 65536 || offset_ == size_)
+                Compact();
+        }
+
+    private:
+        void Compact() noexcept
+        {
+            const size_t queued = QueuedBytes();
+            if (queued > 0)
+                std::memmove(data_.get(), data_.get() + offset_, queued);
+            size_ = queued;
+            offset_ = 0;
+        }
+
+        std::unique_ptr<uint8_t[]> data_;
+        size_t capacity_ = 0;
+        size_t size_ = 0;
+        size_t offset_ = 0;
+    };
+
     bool ConvertAndAppend(
         SwrContext* resampler, int outputChannels, AVSampleFormat outputFormat,
-        const uint8_t** input, int inputSamples, std::vector<uint8_t>& pending)
+        const uint8_t** input, int inputSamples, PendingAudioBuffer& pending)
     {
+        if (outputChannels <= 0) return false;
         const int capacity = swr_get_out_samples(resampler, inputSamples);
         if (capacity < 0) return false;
         if (capacity == 0) return true;
@@ -167,33 +237,27 @@ namespace
                 (channels * bytesPerSampleSize))
             return false;
         const size_t maximumBytes = samples * channels * bytesPerSampleSize;
-        const size_t oldSize = pending.size();
-        if (maximumBytes > pending.max_size() - oldSize)
+        uint8_t* appendDestination = nullptr;
+        if (!pending.PrepareAppend(maximumBytes, appendDestination))
             return false;
-
-        pending.resize(oldSize + maximumBytes);
-        uint8_t* outputPlanes[] = { pending.data() + oldSize };
+        uint8_t* outputPlanes[] = { appendDestination };
         const int convertedSamples = swr_convert(
             resampler, outputPlanes, capacity, input, inputSamples);
-        if (convertedSamples < 0) {
-            pending.resize(oldSize);
+        if (convertedSamples < 0)
             return false;
-        }
 
         const int actualBytes = av_samples_get_buffer_size(nullptr, outputChannels,
             convertedSamples, outputFormat, 1);
         if (actualBytes < 0 ||
-            static_cast<size_t>(actualBytes) > maximumBytes) {
-            pending.resize(oldSize);
+            static_cast<size_t>(actualBytes) > maximumBytes)
             return false;
-        }
-        pending.resize(oldSize + static_cast<size_t>(actualBytes));
+        pending.CommitAppend(static_cast<size_t>(actualBytes));
         return true;
     }
 
     bool FlushResampler(
         SwrContext* resampler, int outputChannels, AVSampleFormat outputFormat,
-        std::vector<uint8_t>& pending)
+        PendingAudioBuffer& pending)
     {
         return ConvertAndAppend(resampler, outputChannels, outputFormat,
             nullptr, 0, pending);
@@ -204,7 +268,7 @@ namespace
         double startSeconds,
         SwrContext* resampler, AVFrame* frame,
         int outputChannels, AVSampleFormat outputFormat,
-        std::vector<uint8_t>& pending)
+        PendingAudioBuffer& pending)
     { 
         int inputSamples = frame->nb_samples;
         if (inputSamples <= 0) return true;
@@ -423,21 +487,14 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
     const size_t bytesPerFrame = mixFormat.value->nBlockAlign;
     const size_t maxQueuedBytes = static_cast<size_t>(mixFormat.value->nSamplesPerSec) *
         bytesPerFrame / 2; // Bound queued audio to approximately 500 ms.
-    std::vector<uint8_t> pending;
-    size_t pendingOffset = 0;
+    PendingAudioBuffer pending;
     bool inputEnded = false;
     bool decoderFlushed = false;
     bool clientStarted = false;
     bool clientPaused = false;
     uint64_t submittedFrames = 0;
 
-    auto queuedBytes = [&]() -> size_t { return pending.size() - pendingOffset; };
-    auto compactQueue = [&]() {
-        if (pendingOffset > 0 && (pendingOffset > 65536 || pendingOffset == pending.size())) {
-            pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(pendingOffset));
-            pendingOffset = 0;
-        }
-    };
+    auto queuedBytes = [&]() -> size_t { return pending.QueuedBytes(); };
 
     while (!stopping_.load()) {
         if (paused_.load()) {
@@ -576,11 +633,10 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                 BYTE* destination = nullptr;
                 if (FAILED(renderClient->GetBuffer(framesToWrite, &destination))) break;
                 const size_t bytesToWrite = static_cast<size_t>(framesToWrite) * bytesPerFrame;
-                std::memcpy(destination, pending.data() + pendingOffset, bytesToWrite);
+                std::memcpy(destination, pending.Data() + pending.Offset(), bytesToWrite);
                 if (FAILED(renderClient->ReleaseBuffer(framesToWrite, 0))) break;
-                pendingOffset += bytesToWrite;
+                pending.Consume(bytesToWrite);
                 submittedFrames += framesToWrite;
-                compactQueue();
             }
 
             UINT32 currentPadding = 0;
