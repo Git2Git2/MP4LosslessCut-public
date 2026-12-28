@@ -302,8 +302,6 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                                     videoIndex, codec, packet.value, frame.value,
                                     [&] { return cancelled_.load(); },
                                     [] { return false; }, inspectFrame);
-                                const bool stopDecoding =
-                                    packetLoop.status == VideoPacketLoopStatus::Stopped;
                                 if (packetLoop.decoderFailure) {
                                     fail(packetLoop.error == AVERROR(EAGAIN)
                                         ? L"映像デコーダーの処理順序を確認できません。"
