@@ -160,6 +160,7 @@ struct VideoRenderer::Impl
         ComPtr<ID3D11Texture2D> texture;
         ComPtr<ID3D11ShaderResourceView> yView;
         ComPtr<ID3D11ShaderResourceView> uvView;
+        D3D11_TEXTURE2D_DESC textureDesc{};
         UINT arraySlice = 0;
     };
     std::array<Nv12ViewCacheEntry, 32> nv12ViewCache{};
@@ -274,7 +275,7 @@ bool VideoRenderer::Initialize(HWND window, std::wstring& error)
         return false;
     }
     impl_->initialized = true;
-    Render();
+    RenderLocked();
     return true;
 }
 
@@ -288,8 +289,17 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
         return false;
     }
 
+    Impl::Nv12ViewCacheEntry* entry = nullptr;
+    for (auto& candidate : impl_->nv12ViewCache) {
+        if (candidate.texture.Get() == texture && candidate.arraySlice == arraySlice) {
+            entry = &candidate;
+            break;
+        }
+    }
+
     D3D11_TEXTURE2D_DESC textureDesc{};
-    texture->GetDesc(&textureDesc);
+    if (entry) textureDesc = entry->textureDesc;
+    else texture->GetDesc(&textureDesc);
     if (textureDesc.Format != DXGI_FORMAT_NV12 ||
         arraySlice >= textureDesc.ArraySize ||
         textureDesc.Width < static_cast<UINT>(width) ||
@@ -299,14 +309,6 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
         error = L"D3D11映像テクスチャ形式が対応していません。";
         return false;
     }
-
-    Impl::Nv12ViewCacheEntry* entry = nullptr;
-    for (auto& candidate : impl_->nv12ViewCache) {
-        if (candidate.texture.Get() == texture && candidate.arraySlice == arraySlice) {
-            entry = &candidate;
-            break;
-        }
-    }
     if (!entry) {
         entry = &impl_->nv12ViewCache[impl_->nextNv12CacheEntry];
         impl_->nextNv12CacheEntry =
@@ -314,6 +316,7 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
         entry->yView.Reset();
         entry->uvView.Reset();
         entry->texture.Reset();
+        entry->textureDesc = {};
 
         D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
         yDesc.Format = DXGI_FORMAT_R8_UNORM;
@@ -346,6 +349,7 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
             return false;
         }
         entry->texture = texture;
+        entry->textureDesc = textureDesc;
         entry->arraySlice = arraySlice;
     }
 
@@ -363,7 +367,7 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
         static_cast<float>(height) / textureDesc.Height, 0.0f, 0.0f
     };
     impl_->context->UpdateSubresource(impl_->colorBuffer.Get(), 0, nullptr, constants, 0, 0);
-    Render();
+    RenderLocked();
     return true;
 }
 
@@ -395,12 +399,17 @@ bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
     view.strides[0] = frame.width;
     view.strides[1] = frame.width / 2 + frame.width % 2;
     view.strides[2] = view.strides[1];
-    return SetFrame(view, error);
+    return SetFrameLocked(view, error);
 }
 
 bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
 {
     std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
+    return SetFrameLocked(frame, error);
+}
+
+bool VideoRenderer::SetFrameLocked(const VideoFrameView& frame, std::wstring& error)
+{
     const int chromaWidth = frame.width > 0
         ? frame.width / 2 + frame.width % 2 : 0;
     const int chromaHeight = frame.height > 0
@@ -510,7 +519,7 @@ bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
         1.0f, 1.0f, 0.0f, 0.0f
     };
     impl_->context->UpdateSubresource(impl_->colorBuffer.Get(), 0, nullptr, constants, 0, 0);
-    Render();
+    RenderLocked();
     return true;
 }
 
@@ -519,7 +528,7 @@ void VideoRenderer::ClearFrame()
     std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     impl_->frameWidth = 0;
     impl_->frameHeight = 0;
-    Render();
+    RenderLocked();
 }
 
 void VideoRenderer::ReleaseFrameResources()
@@ -542,6 +551,8 @@ void VideoRenderer::ReleaseFrameResources()
         entry.yView.Reset();
         entry.uvView.Reset();
         entry.texture.Reset();
+        entry.textureDesc = {};
+        entry.arraySlice = 0;
     }
     impl_->nv12Frame = false;
     impl_->yTexture.Reset();
@@ -549,7 +560,7 @@ void VideoRenderer::ReleaseFrameResources()
     impl_->vTexture.Reset();
     impl_->frameWidth = 0;
     impl_->frameHeight = 0;
-    Render();
+    RenderLocked();
 }
 
 void VideoRenderer::TrimD3D11ViewCache()
@@ -644,12 +655,17 @@ void VideoRenderer::Resize()
     const UINT height = static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top));
     if (SUCCEEDED(impl_->swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0)))
         impl_->CreateTarget();
-    Render();
+    RenderLocked();
 }
 
 void VideoRenderer::Render()
 {
     std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
+    RenderLocked();
+}
+
+void VideoRenderer::RenderLocked()
+{
     if (!impl_->initialized || !impl_->renderTarget) return;
     RECT rc{}; GetClientRect(impl_->window, &rc);
     const float width = static_cast<float>(std::max<LONG>(1, rc.right - rc.left));
