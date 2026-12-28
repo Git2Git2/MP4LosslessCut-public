@@ -463,25 +463,17 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
             return true;
         };
 
-        int readResult = 0;
-        while (!stopping_.load() && !cancelActive_.load()) {
-            readResult = av_read_frame(format.Get(), packet);
-            if (readResult < 0) break;
-            if (packet->stream_index == videoIndex) {
-                const auto decoded = SubmitDecoderPacket(codec, packet, frame,
-                    [&] { return stopping_.load() || cancelActive_.load(); },
-                    processFrame);
-                if (decoded.status == DecoderLoopStatus::Failed ||
-                    decoded.status == DecoderLoopStatus::Stopped) {
-                    stopDecode = true;
-                }
-            }
-            av_packet_unref(packet);
-            if (stopDecode || found) break;
-        }
+        const auto packetLoop = DecodeVideoPackets(format.Get(), videoIndex,
+            codec, packet, frame,
+            [&] { return stopping_.load() || cancelActive_.load(); },
+            [&] { return stopDecode || found; }, processFrame);
+        if (packetLoop.decoderFailure)
+            stopDecode = true;
 
-        const bool reachedEof = readResult == AVERROR_EOF;
-        const bool readFailed = readResult < 0 && !reachedEof &&
+        const bool reachedEof =
+            packetLoop.status == VideoPacketLoopStatus::EndOfFile;
+        const bool readFailed = packetLoop.status == VideoPacketLoopStatus::Failed &&
+            !packetLoop.decoderFailure &&
             !stopping_.load() && !cancelActive_.load();
         if (!found && reachedEof && !stopDecode &&
             !stopping_.load() && !cancelActive_.load()) {
