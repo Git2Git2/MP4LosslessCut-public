@@ -409,13 +409,14 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
                 std::lock_guard<std::mutex> lock(mutex_);
                 waitingForPresentation_ = true;
             }
+            const bool awaitingPresentation = static_cast<bool>(raw->gpuFrame);
             if (!PostMessageW(notifyWindow_, message_, 0,
                 reinterpret_cast<LPARAM>(raw))) {
                 delete raw;
-                if (raw && raw->gpuFrame) AcknowledgeFrame();
+                if (awaitingPresentation) AcknowledgeFrame();
                 return false;
             }
-            if (raw->gpuFrame) {
+            if (awaitingPresentation) {
                 std::unique_lock<std::mutex> lock(mutex_);
                 condition_.wait(lock, [&] {
                     return stopping_.load() || cancelActive_.load() ||
