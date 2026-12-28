@@ -227,6 +227,7 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
     AVCodecContext* codec = nullptr;
     PacketQueue::Item packet;
     AVFrame* frame = av_frame_alloc();
+    AVFrame* displayFrame = av_frame_alloc();
     AVBufferRef* sharedD3D11Device = nullptr;
     bool codecOpened = false;
     if (decoder && renderer &&
@@ -257,14 +258,18 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         }
     }
     av_buffer_unref(&sharedD3D11Device);
-    if (!codecOpened || !codec || !frame) {
-        av_frame_free(&frame); avcodec_free_context(&codec);
+    if (!codecOpened || !codec || !frame || !displayFrame) {
+        av_frame_free(&displayFrame);
+        av_frame_free(&frame);
+        avcodec_free_context(&codec);
         return;
     }
     if (startSeconds > 0.0) avcodec_flush_buffers(codec);
     double fallbackElapsed = 0.0;
     auto fallbackStart = std::chrono::steady_clock::now();
     bool fallbackStarted = false;
+    bool audioClockWasActive = false;
+    double lastAudioElapsed = 0.0;
     const double fallbackFrameSeconds = 1.0 / 30.0;
 
     auto deliver = [&](AVFrame* decoded) -> bool {
@@ -284,6 +289,16 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
             fallbackElapsed += fallbackFrameSeconds;
             displayedSeconds = startSeconds + targetSeconds;
         }
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (waitingForFrame_)
+                return true;
+        }
+        av_frame_unref(displayFrame);
+        if (av_frame_ref(displayFrame, decoded) < 0)
+            return false;
+        decoded = displayFrame;
 
         const auto format = static_cast<AVPixelFormat>(decoded->format);
         const int width = decoded->width;
@@ -369,8 +384,17 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
 
             const bool useAudioClock = audioClock_ && audioClockActive_ &&
                 audioClockActive_->load();
+            if (useAudioClock) {
+                lastAudioElapsed = (std::max)(0.0, audioClock_->load() - audioClockOrigin_);
+                audioClockWasActive = true;
+            } else if (audioClockWasActive) {
+                fallbackStart = std::chrono::steady_clock::now() -
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(lastAudioElapsed));
+                audioClockWasActive = false;
+            }
             const bool timeReached = useAudioClock
-                ? (audioClock_->load() - audioClockOrigin_) + 0.002 >= targetSeconds
+                ? lastAudioElapsed + 0.002 >= targetSeconds
                 : std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - fallbackStart).count() >= targetSeconds;
             if (timeReached) break;
@@ -393,11 +417,7 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
             return false;
         }
 
-        std::unique_lock<std::mutex> lock(mutex_);
-        condition_.wait(lock, [&] { return stopping_.load() || !waitingForFrame_; });
-        const bool presented = !framePresentationFailed_;
-        framePresentationFailed_ = false;
-        return !stopping_.load() && presented;
+        return !stopping_.load();
     };
 
     auto drainDecoder = [&](bool& reachedEof) -> bool {
@@ -473,6 +493,11 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         }
     }
 
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        condition_.wait(lock, [&] { return stopping_.load() || !waitingForFrame_; });
+    }
+    av_frame_free(&displayFrame);
     av_frame_free(&frame);
     avcodec_free_context(&codec);
     if (!stopping_.load())
