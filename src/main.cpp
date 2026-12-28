@@ -794,15 +794,16 @@ namespace
         {
             SeekPreviewWorker* worker = nullptr;
             bool pending = false;
+            std::uint64_t serial = 0;
             void Send()
             {
                 if (pending && worker) {
                     pending = false;
-                    worker->AcknowledgeFrame();
+                    worker->AcknowledgeFrame(serial);
                 }
             }
             ~PresentationAck() { Send(); }
-        } presentationAck{ &g_seekPreviewWorker, static_cast<bool>(owned->gpuFrame) };
+        } presentationAck{ &g_seekPreviewWorker, static_cast<bool>(owned->gpuFrame), owned->serial };
         if (!owned->success) {
             if (!g_seekPreviewActive || !g_videoLoaded ||
                 (!owned->workerFailed && owned->serial != 0 &&
