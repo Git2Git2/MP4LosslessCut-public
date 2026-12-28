@@ -17,6 +17,7 @@
 extern "C"
 {
 #include <libavutil/log.h>
+#include <libavutil/frame.h>
 }
 
 #include <algorithm>
@@ -105,6 +106,7 @@ namespace
     bool g_seekDragging = false;
     bool g_seekCommitHandled = false;
     SeekPreviewWorker g_seekPreviewWorker;
+    std::shared_ptr<AVFrame> g_seekPreviewDisplayedFrame;
     bool g_seekPreviewActive = false;
     bool g_seekPreviewPendingCommit = false;
     bool g_seekResumePlayback = false;
@@ -346,6 +348,7 @@ namespace
         g_displayedFramePoint = BoundaryPoint{};
         g_playbackSession.SetPositionSeconds(0.0);
         g_videoRenderer.ReleaseFrameResources();
+        g_seekPreviewDisplayedFrame.reset();
         ResetTimeLabel();
         if (window)
             SetWindowTextW(window, L"無劣化 MP4 カット");
@@ -681,6 +684,10 @@ namespace
         while (PeekMessageW(&stale, window, kSeekPreviewFrameMessage,
             kSeekPreviewFrameMessage, PM_REMOVE))
             delete reinterpret_cast<SeekPreviewResult*>(stale.lParam);
+        if (g_seekPreviewDisplayedFrame) {
+            g_videoRenderer.TrimD3D11ViewCache();
+            g_seekPreviewDisplayedFrame.reset();
+        }
     }
 
     void CloseLoadedVideo(HWND window)
@@ -754,7 +761,7 @@ namespace
 
         std::wstring error;
         if (!g_seekPreviewWorker.Start(g_sourcePath, window,
-            kSeekPreviewFrameMessage, error)) {
+            kSeekPreviewFrameMessage, &g_videoRenderer, error)) {
             RestoreSeekPlayback(window);
             SetStatusMessage(error.empty()
                 ? L"シークプレビューを開始できませんでした。" : error.c_str());
@@ -782,6 +789,19 @@ namespace
     {
         std::unique_ptr<SeekPreviewResult> owned(result);
         if (!owned) return;
+        struct PresentationAck
+        {
+            SeekPreviewWorker* worker = nullptr;
+            bool pending = false;
+            void Send()
+            {
+                if (pending && worker) {
+                    pending = false;
+                    worker->AcknowledgeFrame();
+                }
+            }
+            ~PresentationAck() { Send(); }
+        } presentationAck{ &g_seekPreviewWorker, static_cast<bool>(owned->gpuFrame) };
         if (!owned->success) {
             if (!g_seekPreviewActive || !g_videoLoaded ||
                 (!owned->workerFailed && owned->serial != 0 &&
@@ -812,11 +832,33 @@ namespace
         g_seekPreviewDisplayedSerial = owned->serial;
 
         std::wstring renderError;
-        if (!g_videoRenderer.SetFrame(owned->frame, renderError)) {
+        bool rendered = false;
+        if (owned->gpuFrame) {
+            AVFrame* gpu = owned->gpuFrame.get();
+            if (gpu->format == AV_PIX_FMT_D3D11 && gpu->data[0]) {
+                rendered = g_videoRenderer.SetD3D11Frame(
+                    reinterpret_cast<ID3D11Texture2D*>(gpu->data[0]),
+                    static_cast<UINT>(reinterpret_cast<std::uintptr_t>(gpu->data[1])),
+                    owned->frame.width, owned->frame.height,
+                    owned->frame.fullRange, owned->frame.bt709, renderError);
+            } else {
+                renderError = L"D3D11プレビュー映像の形式が不正です。";
+            }
+            if (rendered)
+                g_seekPreviewDisplayedFrame = std::move(owned->gpuFrame);
+        } else {
+            rendered = g_videoRenderer.SetFrame(owned->frame, renderError);
+            if (rendered)
+                g_seekPreviewDisplayedFrame.reset();
+        }
+        if (!rendered) {
             WriteDiagnostic(L"Seek preview: renderer rejected decoded frame");
             SetStatusMessage(renderError.c_str());
             return;
         }
+        // Release the worker before commit handling can stop the preview from
+        // inside this UI callback.
+        presentationAck.Send();
 
         g_playbackSession.SetPositionSeconds(owned->seconds);
         g_displayedFramePoint = BoundaryPoint{};
