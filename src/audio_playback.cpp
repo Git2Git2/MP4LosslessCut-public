@@ -9,7 +9,6 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
 #include <libavutil/mem.h>
@@ -58,24 +57,6 @@ namespace
 
 namespace
 {
-    int InterruptAudioIo(void* opaque) noexcept
-    {
-        const auto* stopping = static_cast<const std::atomic_bool*>(opaque);
-        return stopping && stopping->load() ? 1 : 0;
-    }
-
-    std::string ToUtf8Path(const std::wstring& path)
-    {
-        const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (size <= 1) return {};
-        std::string result(static_cast<size_t>(size), '\0');
-        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, result.data(), size, nullptr, nullptr)) return {};
-        result.pop_back();
-        return result;
-    }
-
     struct ComApartment
     {
         HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -83,20 +64,10 @@ namespace
         bool Ready() const { return SUCCEEDED(result); }
     };
 
-    struct FormatOwner
-    {
-        AVFormatContext* value = nullptr;
-        ~FormatOwner() { if (value) avformat_close_input(&value); }
-    };
     struct CodecOwner
     {
         AVCodecContext* value = nullptr;
         ~CodecOwner() { avcodec_free_context(&value); }
-    };
-    struct PacketOwner
-    {
-        AVPacket* value = av_packet_alloc();
-        ~PacketOwner() { av_packet_free(&value); }
     };
     struct FrameOwner
     {
@@ -229,7 +200,8 @@ namespace
     }
 
     bool DecodeAndQueue(
-        AVCodecContext* codec, AVStream* stream, double startSeconds,
+        AVCodecContext* codec, AVRational timeBase, int64_t streamStartTimestamp,
+        double startSeconds,
         SwrContext* resampler, AVFrame* frame,
         int outputChannels, AVSampleFormat outputFormat,
         std::vector<uint8_t>& pending)
@@ -251,10 +223,8 @@ namespace
             const int64_t timestamp = frame->best_effort_timestamp;
             if (timestamp == AV_NOPTS_VALUE)
                 return true;
-            const int64_t streamStart = stream->start_time != AV_NOPTS_VALUE
-                ? stream->start_time : 0;
-            const double frameStart = static_cast<double>(timestamp - streamStart) *
-                av_q2d(stream->time_base);
+            const double frameStart = static_cast<double>(timestamp - streamStartTimestamp) *
+                av_q2d(timeBase);
             const double frameEnd = frameStart +
                 static_cast<double>(inputSamples) / inputRate;
             if (frameEnd <= startSeconds)
@@ -292,12 +262,13 @@ namespace
 
 AudioPlayback::~AudioPlayback() { Stop(); }
 
-bool AudioPlayback::Start(const std::wstring& path, double startSeconds,
+bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
+    AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds,
     PlaybackStartGate* startGate, std::wstring& error)
 {
     Stop();
-    if (path.empty()) {
-        error = L"音声再生用のファイルパスが空です。";
+    if (!packets || !parameters) {
+        error = L"音声再生の初期化情報が不足しています。";
         return false;
     }
     stopping_.store(false);
@@ -305,9 +276,12 @@ bool AudioPlayback::Start(const std::wstring& path, double startSeconds,
     clockSeconds_.store(startSeconds);
     clockActive_.store(false);
     startGate_ = startGate;
+    packets_ = packets;
     try {
-        worker_ = std::thread(&AudioPlayback::Run, this, path, startSeconds);
+        worker_ = std::thread(&AudioPlayback::Run, this, packets, parameters,
+            timeBase, streamStartTimestamp, startSeconds);
     } catch (...) {
+        packets_ = nullptr;
         error = L"音声再生スレッドを開始できません。";
         return false;
     }
@@ -319,18 +293,32 @@ void AudioPlayback::TogglePause()
     paused_.store(!paused_.load());
 }
 
-void AudioPlayback::Stop()
+void AudioPlayback::RequestStop()
 {
     stopping_.store(true);
-    if (worker_.joinable()) worker_.join();
-    startGate_ = nullptr;
 }
 
-void AudioPlayback::Run(std::wstring path, double startSeconds)
+void AudioPlayback::Join()
+{
+    if (worker_.joinable()) worker_.join();
+    startGate_ = nullptr;
+    packets_ = nullptr;
+}
+
+void AudioPlayback::Stop()
+{
+    if (packets_) packets_->Close(true);
+    RequestStop();
+    Join();
+}
+
+void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
+    AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds)
 {
     struct StartupStatus
     {
         PlaybackStartGate* gate = nullptr;
+        PacketQueue* packets = nullptr;
         bool ready = false;
         ~StartupStatus()
         {
@@ -338,6 +326,8 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                 gate->audioAvailable.store(false);
                 if (!ready) gate->audioReady.store(true);
             }
+            if (packets)
+                packets->Close(true);
         }
         void MarkReady(bool hasAudio)
         {
@@ -347,51 +337,20 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
             }
             ready = true;
         }
-    } startup{ startGate_ };
+    } startup{ startGate_, packets };
 
     try {
     ComApartment apartment;
     if (!apartment.Ready()) { AudioDiagnostic(L"COM initialization failed"); return; }
 
-    const std::string utf8 = ToUtf8Path(path);
-    if (utf8.empty()) { AudioDiagnostic(L"path conversion failed"); return; }
-
-    FormatOwner format;
-    format.value = avformat_alloc_context();
-    if (!format.value) {
-        AudioDiagnostic(L"could not allocate input context");
-        return;
-    }
-    format.value->interrupt_callback.callback = InterruptAudioIo;
-    format.value->interrupt_callback.opaque = &stopping_;
-    if (avformat_open_input(&format.value, utf8.c_str(), nullptr, nullptr) < 0) {
-        AudioDiagnostic(L"could not open input"); return;
-    }
-    if (avformat_find_stream_info(format.value, nullptr) < 0) { AudioDiagnostic(L"stream info failed"); return; }
-
-    const int audioIndex = av_find_best_stream(format.value, AVMEDIA_TYPE_AUDIO,
-        -1, -1, nullptr, 0);
-    if (audioIndex < 0) return;
-    AVStream* stream = format.value->streams[audioIndex];
-    if (startSeconds > 0.0) {
-        const int64_t target = static_cast<int64_t>(startSeconds * AV_TIME_BASE);
-        if (av_seek_frame(format.value, -1, target, AVSEEK_FLAG_BACKWARD) < 0) {
-            AudioDiagnostic(L"seek to requested position failed"); return;
-        }
-    }
-    for (unsigned int i = 0; i < format.value->nb_streams; ++i) {
-        if (format.value->streams[i] && static_cast<int>(i) != audioIndex)
-            format.value->streams[i]->discard = AVDISCARD_ALL;
-    }
-    const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
+    const AVCodec* decoder = avcodec_find_decoder(parameters->codec_id);
     if (!decoder) return;
 
     CodecOwner codec;
     codec.value = avcodec_alloc_context3(decoder);
-    PacketOwner packet;
     FrameOwner frame;
-    if (!codec.value || !packet.value || !frame.value) return;
-    if (avcodec_parameters_to_context(codec.value, stream->codecpar) < 0 ||
+    if (!codec.value || !frame.value) return;
+    if (avcodec_parameters_to_context(codec.value, parameters) < 0 ||
         avcodec_open2(codec.value, decoder, nullptr) < 0) return;
     if (startSeconds > 0.0) avcodec_flush_buffers(codec.value);
 
@@ -498,8 +457,8 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                     return true;
                 }
                 if (receiveResult < 0 ||
-                    !DecodeAndQueue(codec.value, stream, startSeconds,
-                        resampler.value, frame.value, mixFormat.value->nChannels,
+                    !DecodeAndQueue(codec.value, timeBase, streamStartTimestamp,
+                        startSeconds, resampler.value, frame.value, mixFormat.value->nChannels,
                         outputFormat, pending))
                     return false;
                 av_frame_unref(frame.value);
@@ -507,24 +466,17 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
             return true;
         };
 
+        PacketQueue::Item packet;
         while (!inputEnded && !stopping_.load() && !paused_.load() &&
             queuedBytes() < maxQueuedBytes) {
-            const int readResult = av_read_frame(format.value, packet.value);
-            if (readResult < 0) {
+            if (!packets || !packets->Pop(packet, stopping_)) {
                 inputEnded = true;
-                if (readResult != AVERROR_EOF)
-                    AudioDiagnostic(L"input read failed before end of file");
                 break;
-            }
-
-            if (packet.value->stream_index != audioIndex) {
-                av_packet_unref(packet.value);
-                continue;
             }
 
             bool packetAccepted = false;
             while (!stopping_.load() && !packetAccepted) {
-                const int sendResult = avcodec_send_packet(codec.value, packet.value);
+                const int sendResult = avcodec_send_packet(codec.value, &packet.packet);
                 if (sendResult == AVERROR(EAGAIN)) {
                     bool reachedEof = false;
                     if (!drainDecoder(reachedEof) || reachedEof) {
@@ -541,7 +493,6 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                 }
 
                 packetAccepted = true;
-                av_packet_unref(packet.value);
                 bool reachedEof = false;
                 if (!drainDecoder(reachedEof)) {
                     AudioDiagnostic(L"audio frame decoding failed");
@@ -550,8 +501,6 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                     inputEnded = true;
                 }
             }
-            if (!packetAccepted)
-                av_packet_unref(packet.value);
         }
 
         if (inputEnded && !decoderFlushed && !stopping_.load()) {

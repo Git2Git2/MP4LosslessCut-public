@@ -1,12 +1,20 @@
 #pragma once
+
 #include <windows.h>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
 
+extern "C" {
+#include <libavcodec/codec_par.h>
+#include <libavutil/rational.h>
+}
+
 #include "media_probe.h"
+#include "packet_queue.h"
 #include "playback_start_gate.h"
 
 class VideoRenderer;
@@ -19,11 +27,15 @@ public:
     VideoPlayback(const VideoPlayback&) = delete;
     VideoPlayback& operator=(const VideoPlayback&) = delete;
 
-    bool Start(const std::wstring& path, HWND notifyWindow, UINT frameMessage,
+    bool Start(PacketQueue* packets, AVCodecParameters* parameters,
+        AVRational timeBase, std::int64_t streamStartTimestamp,
+        HWND notifyWindow, UINT frameMessage,
         const std::atomic<double>* audioClock,
         const std::atomic_bool* audioClockActive, double startSeconds,
         PlaybackStartGate* startGate, VideoRenderer* renderer, std::wstring& error);
     void TogglePause();
+    void RequestStop();
+    void Join();
     void Stop();
     void FramePresented(bool success = true);
     const VideoFrameView* PendingFrameView();
@@ -31,7 +43,9 @@ public:
     void SetPositionSeconds(double seconds) { positionSeconds_.store(seconds); }
 
 private:
-    void Run(std::string utf8Path, double startSeconds, VideoRenderer* renderer);
+    void Run(PacketQueue* packets, AVCodecParameters* parameters,
+        AVRational timeBase, std::int64_t streamStartTimestamp,
+        double startSeconds, VideoRenderer* renderer);
     std::thread worker_;
     HWND notifyWindow_ = nullptr;
     UINT frameMessage_ = 0;
@@ -47,4 +61,5 @@ private:
     const std::atomic_bool* audioClockActive_ = nullptr;
     double audioClockOrigin_ = 0.0;
     PlaybackStartGate* startGate_ = nullptr;
+    PacketQueue* packets_ = nullptr;
 };
