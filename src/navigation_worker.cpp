@@ -292,6 +292,16 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
     std::unique_ptr<NavigationResult> result = std::move(request.result);
     if (!result)
         return nullptr;
+    struct BufferReset {
+        AVPacket* packet;
+        AVFrame* frame;
+        AVFrame* last;
+        ~BufferReset() {
+            if (packet) av_packet_unref(packet);
+            if (frame) av_frame_unref(frame);
+            if (last) av_frame_unref(last);
+        }
+    } reset{packet, frame, lastFrame.get()};
     result->generation = request.generation;
     const std::wstring& path = request.path;
     const double currentSeconds = request.currentSeconds;
@@ -340,9 +350,6 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                         format.Get()->streams[i]->discard = AVDISCARD_ALL;
                 }
                 const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
-                if (packet) av_packet_unref(packet);
-                if (frame) av_frame_unref(frame);
-                if (lastFrame) av_frame_unref(lastFrame.get());
                 const bool previousDirection =
                     kind == NavigationKind::PreviousFrame ||
                     kind == NavigationKind::PreviousKeyframe;
