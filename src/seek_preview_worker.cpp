@@ -309,7 +309,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
     if (format.PrepareDecoder(stream, decoder) >= 0) {
         AVCodecContext* codec = format.GetDecoder();
         // Avoid frame-thread pipeline latency when decoding a seek preview.
-        codec->thread_count = 4;
+        codec->thread_count = 2;
         codec->thread_type = FF_THREAD_SLICE;
         if (hardwareDevice && hardwareState.pixelFormat != AV_PIX_FMT_NONE) {
             codec->opaque = &hardwareState;
@@ -324,7 +324,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         if (format.PrepareDecoder(stream, decoder) >= 0) {
             hardwareState.pixelFormat = AV_PIX_FMT_NONE;
             AVCodecContext* codec = format.GetDecoder();
-            codec->thread_count = 4;
+            codec->thread_count = 2;
             codec->thread_type = FF_THREAD_SLICE;
             decoderOpened = format.OpenDecoder() >= 0;
         }
