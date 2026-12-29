@@ -356,6 +356,9 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                 }
                 if (result->error.empty()) {
                     AVCodecContext* codec = format.GetDecoder();
+                        static thread_local bool cursorValid = false;
+                        static thread_local std::int64_t cursorUs = 0;
+                        std::int64_t& cursorUs = cursorUs_;
                         const std::int64_t origin = stream->start_time != AV_NOPTS_VALUE
                             ? stream->start_time : 0;
                         const long double targetWide =
@@ -401,10 +404,13 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                             if (!result->error.empty()) {
                                 // A required timestamp (notably stream duration for
                                 // last-frame navigation) was unavailable.
-                            } else if (format.SeekFrame(videoIndex, seekTimestamp, AVSEEK_FLAG_BACKWARD) < 0) {
+                            } else if (!((kind == NavigationKind::NextFrame || kind == NavigationKind::NextKeyframe) && cursorValid && targetUs > cursorUs && targetUs - cursorUs <= 1500000) && format.SeekFrame(videoIndex, seekTimestamp, AVSEEK_FLAG_BACKWARD) < 0) {
                                 fail(L"現在位置付近へ移動できませんでした。");
                             } else {
-                                format.FlushDecoderBuffers();
+                                const bool forward = kind == NavigationKind::NextFrame || kind == NavigationKind::NextKeyframe;
+                                const bool reuse = forward && cursorValid && targetUs > cursorUs && targetUs - cursorUs <= 1500000;
+                                if (!reuse) { format.FlushDecoderBuffers(); cursorValid = true; cursorUs = std::numeric_limits<std::int64_t>::min(); }
+                                bool stopAfterPacket = false;
                                 bool selected = false;
                                 std::int64_t selectedUs = 0;
                                 const std::int64_t originUs = av_rescale_q(
@@ -419,6 +425,8 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                     const std::int64_t absoluteUs = av_rescale_q(
                                         pts, stream->time_base, AV_TIME_BASE_Q);
                                     const std::int64_t frameUs = absoluteUs - originUs;
+                                    if (cursorUs != std::numeric_limits<std::int64_t>::min() && frameUs < cursorUs) cursorValid = false;
+                                    cursorUs = frameUs;
                                     const bool decodedKeyframe =
                                         (decoded->flags & AV_FRAME_FLAG_KEY) != 0;
                                     const bool eligible = IsNavigationFrameCandidate(
@@ -439,8 +447,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                         return true;
                                     }
                                     if (previous) {
-                                        if (IsNavigationScanPastTarget(kind, frameUs, targetUs))
-                                            return false;
+                                        if (IsNavigationScanPastTarget(kind, frameUs, targetUs)) { stopAfterPacket = true; return true; }
                                         if (eligible) {
                                             av_frame_unref(lastFrame.value);
                                             if (av_frame_ref(lastFrame.value, decoded) < 0) {
@@ -453,7 +460,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                         }
                                         return true;
                                     }
-                                    if (!previous && eligible) {
+                                    if (!previous && eligible && !selected) {
                                         if (!HoldDecodedFrame(decoded, result->frame, result->avFrame) &&
                                             !CopyDecodedFrame(decoded, result->frame)) {
                                             fail(L"選択フレームの画素形式には対応していません。");
@@ -462,7 +469,8 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                         selectedUs = frameUs;
                                         result->frame.pts = pts;
                                         selected = true;
-                                        return false;
+                                        stopAfterPacket = true;
+                                        return true;
                                     }
                                     return true;
                                 };
@@ -470,7 +478,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                 const auto packetLoop = DecodeVideoPackets(format.Get(),
                                     videoIndex, codec, packet.value, frame.value,
                                     [&] { return cancelled_.load(); },
-                                    [] { return false; }, inspectFrame);
+                                    [&] { return stopAfterPacket; }, inspectFrame);
                                 if (packetLoop.decoderFailure) {
                                     fail(packetLoop.error == AVERROR(EAGAIN)
                                         ? L"映像デコーダーの処理順序を確認できません。"
