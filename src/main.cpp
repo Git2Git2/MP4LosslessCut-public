@@ -426,9 +426,15 @@ namespace
     void HandleNavigationCompleted(NavigationResult* result)
     {
         std::unique_ptr<NavigationResult> owned(result);
-        if (!owned || owned->generation != g_navigationGeneration)
+        if (!owned)
             return;
-        g_navigationWorker.JoinCompleted();
+        struct ResultAckGuard {
+            NavigationWorker& worker;
+            std::uint64_t requestId;
+            ~ResultAckGuard() { worker.AcknowledgeResult(requestId); }
+        } ack{ g_navigationWorker, owned->requestId };
+        if (owned->generation != g_navigationGeneration)
+            return;
         g_navigationActive = false;
 
         if (!owned->success) {
