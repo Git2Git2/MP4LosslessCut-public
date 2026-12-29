@@ -399,6 +399,31 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
                 result->frame.bt709 = selectedFrame->colorspace == AVCOL_SPC_BT709 ||
                     (selectedFrame->colorspace == AVCOL_SPC_UNSPECIFIED &&
                         selectedFrame->height >= 720);
+            } else if (selectedFrame &&
+                (selectedFrame->format == AV_PIX_FMT_YUV420P ||
+                    selectedFrame->format == AV_PIX_FMT_YUVJ420P) &&
+                IsSupportedFrameSize(selectedFrame->width, selectedFrame->height) &&
+                selectedFrame->data[0] && selectedFrame->data[1] &&
+                selectedFrame->data[2] &&
+                selectedFrame->linesize[0] >= selectedFrame->width &&
+                selectedFrame->linesize[1] >= (selectedFrame->width + 1) / 2 &&
+                selectedFrame->linesize[2] >= (selectedFrame->width + 1) / 2) {
+                AVFrame* held = av_frame_alloc();
+                if (!held || av_frame_ref(held, selectedFrame) < 0) {
+                    av_frame_free(&held);
+                    return false;
+                }
+                result->cpuFrame = std::shared_ptr<AVFrame>(held,
+                    [](AVFrame* value) { av_frame_free(&value); });
+                result->frame.width = selectedFrame->width;
+                result->frame.height = selectedFrame->height;
+                result->frame.fullRange =
+                    selectedFrame->format == AV_PIX_FMT_YUVJ420P ||
+                    selectedFrame->color_range == AVCOL_RANGE_JPEG;
+                result->frame.bt709 =
+                    selectedFrame->colorspace == AVCOL_SPC_BT709 ||
+                    (selectedFrame->colorspace == AVCOL_SPC_UNSPECIFIED &&
+                        selectedFrame->height >= 720);
             } else if (!CopyPreviewFrameForDecoder(
                 selectedFrame, transferFrame, hardwareState.pixelFormat, result->frame)) {
                 return false;
@@ -413,12 +438,13 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
             if (cancelActive_.load() || stopping_.load())
                 return true;
             SeekPreviewResult* raw = result.release();
-            if (raw->gpuFrame) {
+            const bool awaitingPresentation =
+                static_cast<bool>(raw->gpuFrame) || static_cast<bool>(raw->cpuFrame);
+            if (awaitingPresentation) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 waitingForPresentation_ = true;
                 waitingPresentationSerial_ = serial;
             }
-            const bool awaitingPresentation = static_cast<bool>(raw->gpuFrame);
             if (!PostMessageW(notifyWindow_, message_, 0,
                 reinterpret_cast<LPARAM>(raw))) {
                 delete raw;

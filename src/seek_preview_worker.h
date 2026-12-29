@@ -22,6 +22,7 @@ struct SeekPreviewResult
     double seconds = 0.0;
     VideoFrame frame;
     std::shared_ptr<AVFrame> gpuFrame;
+    std::shared_ptr<AVFrame> cpuFrame;
 };
 
 class SeekPreviewWorker

@@ -812,7 +812,8 @@ namespace
                 }
             }
             ~PresentationAck() { Send(); }
-        } presentationAck{ &g_seekPreviewWorker, static_cast<bool>(owned->gpuFrame), owned->serial };
+        } presentationAck{ &g_seekPreviewWorker,
+            static_cast<bool>(owned->gpuFrame) || static_cast<bool>(owned->cpuFrame), owned->serial };
         if (!owned->success) {
             if (!g_seekPreviewActive || !g_videoLoaded ||
                 (!owned->workerFailed && owned->serial != 0 &&
@@ -857,6 +858,37 @@ namespace
             }
             if (rendered)
                 g_seekPreviewDisplayedFrame = std::move(owned->gpuFrame);
+        } else if (owned->cpuFrame) {
+            const AVFrame* cpu = owned->cpuFrame.get();
+            const auto format = static_cast<AVPixelFormat>(cpu->format);
+            if ((format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) &&
+                IsSupportedFrameSize(cpu->width, cpu->height) &&
+                cpu->data[0] && cpu->data[1] && cpu->data[2] &&
+                cpu->linesize[0] >= cpu->width &&
+                cpu->linesize[1] >= (cpu->width + 1) / 2 &&
+                cpu->linesize[2] >= (cpu->width + 1) / 2) {
+                VideoFrameView view{};
+                view.width = cpu->width;
+                view.height = cpu->height;
+                view.fullRange = owned->frame.fullRange;
+                view.bt709 = owned->frame.bt709;
+                view.timestampValid = owned->frame.timestampValid;
+                view.pts = owned->frame.pts;
+                view.timeBaseNum = owned->frame.timeBaseNum;
+                view.timeBaseDen = owned->frame.timeBaseDen;
+                view.seconds = owned->frame.seconds;
+                view.planes[0] = cpu->data[0];
+                view.planes[1] = cpu->data[1];
+                view.planes[2] = cpu->data[2];
+                view.strides[0] = cpu->linesize[0];
+                view.strides[1] = cpu->linesize[1];
+                view.strides[2] = cpu->linesize[2];
+                rendered = g_videoRenderer.SetFrame(view, renderError);
+            } else {
+                renderError = L"CPUプレビュー映像の形式が不正です。";
+            }
+            if (rendered)
+                g_seekPreviewDisplayedFrame.reset();
         } else {
             rendered = g_videoRenderer.SetFrame(owned->frame, renderError);
             if (rendered)
@@ -905,6 +937,7 @@ namespace
             // SetFrame has uploaded the preview pixels to D3D11; release the
             // temporary CPU-side YUV buffers before starting playback workers.
             owned->frame = VideoFrame{};
+            owned->cpuFrame.reset();
 
             std::wstring startError;
             if (StartPlaybackWorkers(GetParent(g_seekBar), owned->seconds, startError)) {
