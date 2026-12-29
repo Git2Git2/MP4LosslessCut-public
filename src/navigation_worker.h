@@ -51,10 +51,11 @@ private:
         UINT completedMessage = 0;
         std::uint64_t generation = 0;
         std::uint64_t requestId = 0;
+        std::unique_ptr<NavigationResult> result;
     };
 
     void Run() noexcept;
-    std::unique_ptr<NavigationResult> ProcessRequest(const Request& request);
+    std::unique_ptr<NavigationResult> ProcessRequest(Request request);
     std::thread worker_;
     std::unique_ptr<class DecoderSession> format_;
     std::atomic_bool cancelled_{ false };
