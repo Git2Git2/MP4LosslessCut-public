@@ -152,7 +152,6 @@ void NavigationWorker::CancelAndJoin()
     if (worker_.joinable())
         worker_.join();
     sessionReady_.store(false);
-    format_.reset();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopRequested_ = false;
