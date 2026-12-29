@@ -636,7 +636,7 @@ namespace
     {
         KillTimer(window, kPlaybackStartupTimerId);
         g_playbackStarting = false;
-        g_playbackStartGate.released.store(true);
+        g_playbackStartGate.Release();
     }
 
     bool StartPlaybackWorkers(HWND window, double startSeconds, std::wstring& error)
@@ -650,7 +650,7 @@ namespace
         g_playbackSession.SetPositionSeconds(startSeconds);
         if (!g_playbackSession.Start(g_sourcePath, window, kPlaybackFrameMessage,
             startSeconds, &g_playbackStartGate, &g_videoRenderer, error)) {
-            g_playbackStartGate.released.store(true);
+            g_playbackStartGate.Release();
             return false;
         }
         g_playbackStarting = true;
@@ -675,7 +675,7 @@ namespace
         }
         if (g_playbackStartGate.videoReady.load() &&
             g_playbackStartGate.audioReady.load()) {
-            g_playbackStartGate.released.store(true);
+            g_playbackStartGate.Release();
             KillTimer(window, kPlaybackStartupTimerId);
             g_playbackStarting = false;
             SetStatusMessage(L"");
