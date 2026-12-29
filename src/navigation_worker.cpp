@@ -215,6 +215,11 @@ bool NavigationWorker::Start(const std::wstring& path, double currentSeconds,
 void NavigationWorker::Run() noexcept
 {
     try {
+        PacketOwner packet;
+        FrameOwner frame;
+        frame.value = av_frame_alloc();
+        auto freeFrame = [](AVFrame* value) { av_frame_free(&value); };
+        std::unique_ptr<AVFrame, void(*)(AVFrame*)> lastFrame(nullptr, freeFrame);
         for (;;) {
             Request request;
             {
@@ -230,7 +235,7 @@ void NavigationWorker::Run() noexcept
 
             std::unique_ptr<NavigationResult> result;
             try {
-                result = ProcessRequest(std::move(request));
+                result = ProcessRequest(std::move(request), packet.value, frame.value, lastFrame);
             } catch (...) {
                 sessionReady_.store(false);
                 format_.reset();
@@ -281,7 +286,8 @@ void NavigationWorker::Run() noexcept
     workerRunning_.store(false);
 }
 
-std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request request)
+std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request request, AVPacket* packet, AVFrame* frame,
+    std::unique_ptr<AVFrame, void(*)(AVFrame*)>& lastFrame)
 {
     std::unique_ptr<NavigationResult> result = std::move(request.result);
     if (!result)
@@ -334,15 +340,14 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                         format.Get()->streams[i]->discard = AVDISCARD_ALL;
                 }
                 const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
-                PacketOwner packet;
-                FrameOwner frame;
-                FrameOwner lastFrame;
-                frame.value = av_frame_alloc();
+                if (packet) av_packet_unref(packet);
+                if (frame) av_frame_unref(frame);
+                if (lastFrame) av_frame_unref(lastFrame.get());
                 const bool previousDirection =
                     kind == NavigationKind::PreviousFrame ||
                     kind == NavigationKind::PreviousKeyframe;
                 if (kind == NavigationKind::LastFrame || previousDirection)
-                    lastFrame.value = av_frame_alloc();
+                    if (!lastFrame) lastFrame.reset(av_frame_alloc());
                 bool decoderReady = format.GetDecoder() != nullptr;
                 if (!decoder && result->error.empty()) {
                     fail(L"この映像コーデックのデコーダーがありません。");
@@ -351,9 +356,9 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                     format.GetDecoder()->thread_count = 1;
                     decoderReady = format.OpenDecoder() >= 0;
                 }
-                if (result->error.empty() && (!packet.value || !frame.value ||
+                if (result->error.empty() && (!packet || !frame ||
                     ((kind == NavigationKind::LastFrame || previousDirection) &&
-                        !lastFrame.value) || !decoderReady)) {
+                        !lastFrame) || !decoderReady)) {
                     fail(L"フレーム移動用デコーダーを初期化できません。");
                 }
                 if (result->error.empty()) {
@@ -443,8 +448,8 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                         kind == NavigationKind::PreviousKeyframe;
 
                                     if (kind == NavigationKind::LastFrame) {
-                                        av_frame_unref(lastFrame.value);
-                                        if (av_frame_ref(lastFrame.value, decoded) < 0) {
+                                        av_frame_unref(lastFrame.get());
+                                        if (av_frame_ref(lastFrame.get(), decoded) < 0) {
                                             fail(L"最終フレームを保持できませんでした。");
                                             return false;
                                         }
@@ -454,10 +459,11 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                         return true;
                                     }
                                     if (previous) {
+                                        if (stopAfterPacket) return true;
                                         if (IsNavigationScanPastTarget(kind, frameUs, targetUs)) { stopAfterPacket = true; return true; }
                                         if (eligible) {
-                                            av_frame_unref(lastFrame.value);
-                                            if (av_frame_ref(lastFrame.value, decoded) < 0) {
+                                            av_frame_unref(lastFrame.get());
+                                            if (av_frame_ref(lastFrame.get(), decoded) < 0) {
                                                 fail(L"選択フレームを保持できませんでした。");
                                                 return false;
                                             }
@@ -483,7 +489,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                 };
 
                                 const auto packetLoop = DecodeVideoPackets(format.Get(),
-                                    videoIndex, codec, packet.value, frame.value,
+                                    videoIndex, codec, packet, frame,
                                     [&] { return cancelled_.load(); },
                                     [&] { return stopAfterPacket; }, inspectFrame);
                                 if (packetLoop.status == VideoPacketLoopStatus::EndOfFile || cancelled_.load() || !result->error.empty()) cursorValid = false;
@@ -497,7 +503,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
 
                                 if (!cancelled_.load() &&
                                     packetLoop.status == VideoPacketLoopStatus::EndOfFile) {
-                                    const auto flushed = FlushDecoder(codec, frame.value,
+                                    const auto flushed = FlushDecoder(codec, frame,
                                         [&] { return cancelled_.load(); }, inspectFrame);
                                     if (flushed.status == DecoderLoopStatus::Failed &&
                                         result->error.empty()) {
@@ -507,8 +513,8 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
 
                                 if (!cancelled_.load() && selected && result->error.empty() &&
                                     (kind == NavigationKind::LastFrame || previousDirection) &&
-                                    !HoldDecodedFrame(lastFrame.value, result->frame, result->avFrame) &&
-                                    !CopyDecodedFrame(lastFrame.value, result->frame)) {
+                                    !HoldDecodedFrame(lastFrame.get(), result->frame, result->avFrame) &&
+                                    !CopyDecodedFrame(lastFrame.get(), result->frame)) {
                                     fail(kind == NavigationKind::LastFrame
                                         ? L"最終フレームの画素形式には対応していません。"
                                         : L"選択フレームの画素形式には対応していません。");
