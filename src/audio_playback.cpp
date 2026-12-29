@@ -346,8 +346,11 @@ bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
     stopping_.store(false);
     paused_.store(false);
     clockSeconds_.store(startSeconds);
-    clockActive_.store(false);
     startGate_ = startGate;
+    if (startGate_)
+        startGate_->SetAudioClockActive(clockActive_, false);
+    else
+        clockActive_.store(false);
     packets_ = packets;
     try {
         worker_ = std::thread(&AudioPlayback::Run, this, packets, parameters,
@@ -371,10 +374,10 @@ void AudioPlayback::TogglePause()
 
 void AudioPlayback::RequestStop()
 {
-    {
-        std::lock_guard<std::mutex> lock(pauseMutex_);
+    if (startGate_)
+        startGate_->RequestStop(stopping_);
+    else
         stopping_.store(true);
-    }
     pauseCondition_.notify_all();
 }
 
@@ -402,19 +405,15 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         bool ready = false;
         ~StartupStatus()
         {
-            if (gate) {
-                gate->audioAvailable.store(false);
-                if (!ready) gate->audioReady.store(true);
-            }
+            if (gate)
+                gate->SetAudioStartup(false, true);
             if (packets)
                 packets->Close(true);
         }
         void MarkReady(bool hasAudio)
         {
-            if (gate) {
-                gate->audioAvailable.store(hasAudio);
-                gate->audioReady.store(true);
-            }
+            if (gate)
+                gate->SetAudioStartup(hasAudio, true);
             ready = true;
         }
     } startup{ startGate_, packets };
@@ -486,8 +485,8 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
     av_channel_layout_uninit(&inputLayout);
 
     startup.MarkReady(true);
-    while (startGate_ && !stopping_.load() && !startGate_->released.load())
-        Sleep(2);
+    if (startGate_)
+        startGate_->WaitUntilReleased(stopping_);
     if (stopping_.load()) {
         return;
     }
@@ -624,7 +623,10 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
              (inputEnded && queuedBytes() > 0))) {
             if (FAILED(audioClient->Start())) break;
             clientStarted = true;
-            clockActive_.store(true);
+            if (startGate_)
+                startGate_->SetAudioClockActive(clockActive_, true);
+            else
+                clockActive_.store(true);
         }
 
         if (clientStarted) {
@@ -660,13 +662,22 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         }
     }
 
-    clockActive_.store(false);
+    if (startGate_)
+        startGate_->SetAudioClockActive(clockActive_, false);
+    else
+        clockActive_.store(false);
     if (clientStarted) audioClient->Stop();
     } catch (const std::exception&) {
-        clockActive_.store(false);
+        if (startGate_)
+            startGate_->SetAudioClockActive(clockActive_, false);
+        else
+            clockActive_.store(false);
         AudioDiagnostic(L"worker caught a standard C++ exception");
     } catch (...) {
-        clockActive_.store(false);
+        if (startGate_)
+            startGate_->SetAudioClockActive(clockActive_, false);
+        else
+            clockActive_.store(false);
         AudioDiagnostic(L"worker caught an unknown exception");
     }
 }
