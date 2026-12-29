@@ -55,7 +55,7 @@ namespace
     constexpr UINT_PTR kNavigationRepeatTimerId = 2;
     constexpr UINT_PTR kSeekPreviewTimerId = 3;
     constexpr UINT_PTR kSeekPreviewIdleTimerId = 5;
-    constexpr UINT kSeekPreviewIdleTimeoutMs = 15000;
+    constexpr UINT kSeekPreviewIdleTimeoutMs = 5000;
     constexpr UINT_PTR kPlaybackStartupTimerId = 4;
     constexpr UINT kNavigationRepeatInitialDelayMs = 420;
     constexpr UINT kNavigationRepeatIntervalMs = 140;
@@ -392,27 +392,33 @@ namespace
         if (!g_videoLoaded || g_isLoading || g_sourcePath.empty())
             return;
 
-        // PositionSeconds tracks the frame currently handed to the UI, unlike
-        // the audio clock which may be slightly ahead of the displayed image.
+        // Keep the demuxer and decoder open across successful requests in
+        // one held navigation gesture. All other operations cancel the session.
+        const bool reuseSession = g_navigationWorker.HasSession();
         const double currentSeconds = (std::clamp)(
             g_playbackSession.PositionSeconds(), 0.0, g_durationSeconds);
-        CancelNavigation(window);
-        StopSeekPreview(window);
-        CancelPlaybackStartup(window);
-        g_playbackSession.Stop();
-        g_videoRenderer.TrimD3D11ViewCache();
-        DiscardQueuedPlaybackMessages(window);
+        if (!reuseSession) {
+            CancelNavigation(window);
+            StopSeekPreview(window);
+            CancelPlaybackStartup(window);
+            g_playbackSession.Stop();
+            g_videoRenderer.TrimD3D11ViewCache();
+            DiscardQueuedPlaybackMessages(window);
 
-        g_playbackActive = false;
-        g_playbackPaused = false;
-        UpdatePlaybackTimer(window);
-        SetWindowTextW(g_playButton, L"再生");
+            g_playbackActive = false;
+            g_playbackPaused = false;
+            UpdatePlaybackTimer(window);
+            SetWindowTextW(g_playButton, L"再生");
+        }
         std::wstring error;
         g_navigationActive = true;
         if (!g_navigationWorker.Start(g_sourcePath, currentSeconds, kind,
             window, kNavigationCompletedMessage, g_navigationGeneration, error)) {
             g_navigationActive = false;
-            SetStatusMessage( error.c_str());
+            StopNavigationRepeat(window);
+            g_navigationWorker.CancelAndJoin();
+            SetStatusMessage(error.c_str());
+            UpdateBoundaryUi();
             return;
         }
         UpdateBoundaryUi();
@@ -423,15 +429,17 @@ namespace
         std::unique_ptr<NavigationResult> owned(result);
         if (!owned || owned->generation != g_navigationGeneration)
             return;
-        g_navigationWorker.CancelAndJoin();
+        g_navigationWorker.JoinCompleted();
         g_navigationActive = false;
 
         if (!owned->success) {
+            StopNavigationRepeat(GetParent(g_playButton));
+            g_navigationWorker.CancelAndJoin();
             if (owned->internalError) {
                 SetStatusMessage(L"フレーム移動中に予期しないエラーが発生しました。");
             } else if (!owned->error.empty() &&
                 owned->error != L"フレーム移動はキャンセルされました。") {
-                SetStatusMessage( owned->error.c_str());
+                SetStatusMessage(owned->error.c_str());
             }
             UpdateBoundaryUi();
             return;
@@ -439,10 +447,14 @@ namespace
 
         std::wstring renderError;
         if (!g_videoRenderer.SetFrame(owned->frame, renderError)) {
-            SetStatusMessage( renderError.c_str());
+            StopNavigationRepeat(GetParent(g_playButton));
+            g_navigationWorker.CancelAndJoin();
+            SetStatusMessage(renderError.c_str());
             UpdateBoundaryUi();
             return;
         }
+        if (!g_repeatHeld)
+            g_navigationWorker.CancelAndJoin();
         g_playbackSession.SetPositionSeconds(owned->seconds);
         g_displayedFramePoint = BoundaryPoint{};
         if (owned->frame.timestampValid) {
@@ -1259,6 +1271,8 @@ namespace
         KillTimer(window, kNavigationRepeatTimerId);
         g_repeatHeld = false;
         g_repeatButton = nullptr;
+        if (!g_navigationActive)
+            g_navigationWorker.CancelAndJoin();
     }
 
     LRESULT CALLBACK NavigationButtonSubclassProc(HWND control, UINT message,
