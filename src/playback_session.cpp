@@ -122,10 +122,7 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
         ~StartupStatus()
         {
             if (gate && !completed) {
-                gate->audioAvailable.store(false);
-                gate->audioReady.store(true);
-                gate->videoFailed.store(true);
-                gate->videoReady.store(true);
+                gate->SetStartupFailure();
             }
         }
     } startup{ startGate };
@@ -202,13 +199,11 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                     startSeconds, startGate, audioError)) {
                     audioEnabled = false;
                     if (startGate) {
-                        startGate->audioAvailable.store(false);
-                        startGate->audioReady.store(true);
+                        startGate->SetAudioStartup(false, true);
                     }
                 }
             } else if (startGate) {
-                startGate->audioAvailable.store(false);
-                startGate->audioReady.store(true);
+                startGate->SetAudioStartup(false, true);
             }
 
             std::wstring videoError;
@@ -218,8 +213,7 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                 notifyWindow, frameMessage, audio_.ClockSource(),
                 audio_.ClockActiveSource(), startSeconds, startGate, renderer, videoError)) {
                 if (startGate) {
-                    startGate->videoFailed.store(true);
-                    startGate->videoReady.store(true);
+                    startGate->SetVideoStartup(true, true);
                 }
                 audioPackets_.Close(true);
                 audio_.RequestStop();
