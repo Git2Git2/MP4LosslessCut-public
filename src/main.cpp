@@ -416,7 +416,6 @@ namespace
             window, kNavigationCompletedMessage, g_navigationGeneration, error)) {
             g_navigationActive = false;
             StopNavigationRepeat(window);
-            g_navigationWorker.CancelAndJoin();
             SetStatusMessage(error.c_str());
             UpdateBoundaryUi();
             return;
@@ -434,7 +433,6 @@ namespace
 
         if (!owned->success) {
             StopNavigationRepeat(GetParent(g_playButton));
-            g_navigationWorker.CancelAndJoin();
             if (owned->internalError) {
                 SetStatusMessage(L"フレーム移動中に予期しないエラーが発生しました。");
             } else if (!owned->error.empty() &&
@@ -448,7 +446,6 @@ namespace
         std::wstring renderError;
         if (!g_videoRenderer.SetFrame(owned->frame, renderError)) {
             StopNavigationRepeat(GetParent(g_playButton));
-            g_navigationWorker.CancelAndJoin();
             SetStatusMessage(renderError.c_str());
             UpdateBoundaryUi();
             return;
