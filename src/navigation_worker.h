@@ -28,7 +28,9 @@ public:
     NavigationWorker(const NavigationWorker&) = delete;
     NavigationWorker& operator=(const NavigationWorker&) = delete;
 
+    void JoinCompleted();
     void CancelAndJoin();
+    bool HasSession() const noexcept { return static_cast<bool>(format_); }
     bool Start(const std::wstring& path, double currentSeconds,
         NavigationKind kind, HWND notifyWindow, UINT completedMessage,
         std::uint64_t generation, std::wstring& error);
@@ -38,5 +40,6 @@ private:
         double currentSeconds, NavigationKind kind, HWND notifyWindow,
         UINT completedMessage, std::uint64_t generation);
     std::thread worker_;
+    std::unique_ptr<class DecoderSession> format_;
     std::atomic_bool cancelled_{ false };
 };
