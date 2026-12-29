@@ -416,7 +416,6 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         {
             if (gate)
                 gate->SetAudioStartup(hasAudio, true);
-            ready = true;
         }
     } startup{ startGate_, packets };
 
