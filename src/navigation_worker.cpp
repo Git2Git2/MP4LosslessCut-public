@@ -90,6 +90,8 @@ namespace
 
 }
 
+NavigationWorker::NavigationWorker() = default;
+
 NavigationWorker::~NavigationWorker()
 {
     CancelAndJoin();
