@@ -2,8 +2,10 @@
 
 #include <windows.h>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -15,6 +17,7 @@ struct AVFrame;
 struct NavigationResult
 {
     std::uint64_t generation = 0;
+    std::uint64_t requestId = 0;
     bool success = false;
     bool internalError = false;
     double seconds = 0.0;
@@ -31,18 +34,39 @@ public:
     NavigationWorker(const NavigationWorker&) = delete;
     NavigationWorker& operator=(const NavigationWorker&) = delete;
 
-    void JoinCompleted();
+    void AcknowledgeResult(std::uint64_t requestId) noexcept;
     void CancelAndJoin();
-    bool HasSession() const noexcept { return static_cast<bool>(format_); }
+    bool HasSession() const noexcept { return sessionReady_.load(); }
     bool Start(const std::wstring& path, double currentSeconds,
         NavigationKind kind, HWND notifyWindow, UINT completedMessage,
         std::uint64_t generation, std::wstring& error);
 
 private:
-    void Run(std::unique_ptr<NavigationResult> result, std::wstring path,
-        double currentSeconds, NavigationKind kind, HWND notifyWindow,
-        UINT completedMessage, std::uint64_t generation);
+    struct Request
+    {
+        std::wstring path;
+        double currentSeconds = 0.0;
+        NavigationKind kind = NavigationKind::NextFrame;
+        HWND notifyWindow = nullptr;
+        UINT completedMessage = 0;
+        std::uint64_t generation = 0;
+        std::uint64_t requestId = 0;
+    };
+
+    void Run() noexcept;
+    std::unique_ptr<NavigationResult> ProcessRequest(const Request& request);
     std::thread worker_;
     std::unique_ptr<class DecoderSession> format_;
     std::atomic_bool cancelled_{ false };
+    std::atomic_bool sessionReady_{ false };
+    std::atomic_bool workerRunning_{ false };
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    Request pendingRequest_;
+    bool requestPending_ = false;
+    bool awaitingAck_ = false;
+    bool stopRequested_ = false;
+    std::uint64_t awaitingAckId_ = 0;
+    std::uint64_t nextRequestId_ = 1;
+    std::wstring sessionPath_;
 };
