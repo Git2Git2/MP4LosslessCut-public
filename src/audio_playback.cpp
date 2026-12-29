@@ -360,7 +360,7 @@ bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
     } catch (...) {
         packets_ = nullptr;
         videoPlayback_ = nullptr;
-        error = L"音声再生スレッドを開始できません。"
+        error = L"音声再生スレッドを開始できません。";
         return false;
     }
     return true;
