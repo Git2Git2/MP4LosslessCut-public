@@ -405,7 +405,6 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
     {
         PlaybackStartGate* gate = nullptr;
         PacketQueue* packets = nullptr;
-        bool ready = false;
         ~StartupStatus()
         {
             if (gate)
