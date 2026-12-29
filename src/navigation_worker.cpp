@@ -163,11 +163,13 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
         int code = 0;
         if (!format.Get()) {
             code = format.Open(path, AVIOInterruptCB{ InterruptAvio, &cancelled_ });
-            if (code >= 0) code = format.FindStreamInfo();
+            if (code < 0) {
+                fail(L"フレーム移動用に動画を開けません: " + AvError(code));
+            } else if ((code = format.FindStreamInfo()) < 0) {
+                fail(L"動画情報を読み取れません: " + AvError(code));
+            }
         }
-        if (code < 0) {
-            fail(L"フレーム移動用に動画を開けません: " + AvError(code));
-        } else if (cancelled_.load()) {
+        if (result->error.empty() && cancelled_.load()) {
             fail(L"フレーム移動はキャンセルされました。");
         } else {
             const int videoIndex = av_find_best_stream(
