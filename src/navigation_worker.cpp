@@ -169,7 +169,9 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                 fail(L"動画情報を読み取れません: " + AvError(code));
             }
         }
-        if (result->error.empty() && cancelled_.load()) {
+        if (!result->error.empty()) {
+            // Opening or probing failed; discard this session after the request.
+        } else if (cancelled_.load()) {
             fail(L"フレーム移動はキャンセルされました。");
         } else {
             const int videoIndex = av_find_best_stream(
