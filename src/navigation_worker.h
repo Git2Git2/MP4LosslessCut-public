@@ -10,6 +10,8 @@
 #include "media_probe.h"
 #include "navigation_logic.h"
 
+struct AVFrame;
+
 struct NavigationResult
 {
     std::uint64_t generation = 0;
@@ -17,6 +19,7 @@ struct NavigationResult
     bool internalError = false;
     double seconds = 0.0;
     VideoFrame frame;
+    std::shared_ptr<AVFrame> avFrame;
     std::wstring error;
 };
 

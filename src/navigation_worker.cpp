@@ -79,6 +79,38 @@ namespace
         return true;
     }
 
+    bool HoldDecodedFrame(const AVFrame* source, VideoFrame& metadata,
+        std::shared_ptr<AVFrame>& held)
+    {
+        if (!source) return false;
+        const auto format = static_cast<AVPixelFormat>(source->format);
+        const int width = source->width;
+        const int height = source->height;
+        const int chromaWidth = (width + 1) / 2;
+        if ((format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) ||
+            !IsSupportedFrameSize(width, height) ||
+            !source->data[0] || !source->data[1] || !source->data[2] ||
+            source->linesize[0] < width ||
+            source->linesize[1] < chromaWidth ||
+            source->linesize[2] < chromaWidth)
+            return false;
+
+        AVFrame* copy = av_frame_alloc();
+        if (!copy || av_frame_ref(copy, source) < 0) {
+            av_frame_free(&copy);
+            return false;
+        }
+        held = std::shared_ptr<AVFrame>(copy,
+            [](AVFrame* value) { av_frame_free(&value); });
+        metadata.width = width;
+        metadata.height = height;
+        metadata.fullRange = format == AV_PIX_FMT_YUVJ420P ||
+            source->color_range == AVCOL_RANGE_JPEG;
+        metadata.bt709 = source->colorspace == AVCOL_SPC_BT709 ||
+            (source->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
+        return true;
+    }
+
     struct PacketOwner {
         AVPacket* value = av_packet_alloc();
         ~PacketOwner() { av_packet_free(&value); }
@@ -309,7 +341,8 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                                         return true;
                                     }
                                     if (!previous && eligible) {
-                                        if (!CopyDecodedFrame(decoded, result->frame)) {
+                                        if (!HoldDecodedFrame(decoded, result->frame, result->avFrame) &&
+                                            !CopyDecodedFrame(decoded, result->frame)) {
                                             fail(L"選択フレームの画素形式には対応していません。");
                                             return false;
                                         }
@@ -345,6 +378,7 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
 
                                 if (!cancelled_.load() && selected && result->error.empty() &&
                                     (kind == NavigationKind::LastFrame || previousDirection) &&
+                                    !HoldDecodedFrame(lastFrame.value, result->frame, result->avFrame) &&
                                     !CopyDecodedFrame(lastFrame.value, result->frame)) {
                                     fail(kind == NavigationKind::LastFrame
                                         ? L"最終フレームの画素形式には対応していません。"
