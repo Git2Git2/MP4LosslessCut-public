@@ -191,7 +191,10 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                 FrameOwner frame;
                 FrameOwner lastFrame;
                 frame.value = av_frame_alloc();
-                if (kind == NavigationKind::LastFrame)
+                const bool previousDirection =
+                    kind == NavigationKind::PreviousFrame ||
+                    kind == NavigationKind::PreviousKeyframe;
+                if (kind == NavigationKind::LastFrame || previousDirection)
                     lastFrame.value = av_frame_alloc();
                 bool decoderReady = format.GetDecoder() != nullptr;
                 if (!decoder && result->error.empty()) {
@@ -202,7 +205,8 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                     decoderReady = format.OpenDecoder() >= 0;
                 }
                 if (result->error.empty() && (!packet.value || !frame.value ||
-                    (kind == NavigationKind::LastFrame && !lastFrame.value) || !decoderReady)) {
+                    ((kind == NavigationKind::LastFrame || previousDirection) &&
+                        !lastFrame.value) || !decoderReady)) {
                     fail(L"フレーム移動用デコーダーを初期化できません。");
                 }
                 if (result->error.empty()) {
@@ -237,9 +241,6 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                                     seekTimestamp = origin + durationTicks;
                                 }
                             }
-                            const bool previousDirection =
-                                kind == NavigationKind::PreviousFrame ||
-                                kind == NavigationKind::PreviousKeyframe;
                             // Start previous navigation two seconds before the target.
                             // This gives long MP4 indexes with coarse/late seek points
                             // enough preroll to decode frames preceding the target.
@@ -296,8 +297,9 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                                         if (IsNavigationScanPastTarget(kind, frameUs, targetUs))
                                             return false;
                                         if (eligible) {
-                                            if (!CopyDecodedFrame(decoded, result->frame)) {
-                                                fail(L"選択フレームの画素形式には対応していません。");
+                                            av_frame_unref(lastFrame.value);
+                                            if (av_frame_ref(lastFrame.value, decoded) < 0) {
+                                                fail(L"選択フレームを保持できませんでした。");
                                                 return false;
                                             }
                                             selectedUs = frameUs;
@@ -341,10 +343,12 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                                     }
                                 }
 
-                                if (!cancelled_.load() && kind == NavigationKind::LastFrame &&
-                                    selected && result->error.empty() &&
+                                if (!cancelled_.load() && selected && result->error.empty() &&
+                                    (kind == NavigationKind::LastFrame || previousDirection) &&
                                     !CopyDecodedFrame(lastFrame.value, result->frame)) {
-                                    fail(L"最終フレームの画素形式には対応していません。");
+                                    fail(kind == NavigationKind::LastFrame
+                                        ? L"最終フレームの画素形式には対応していません。"
+                                        : L"選択フレームの画素形式には対応していません。");
                                 }
 
                                 if (cancelled_.load()) {
