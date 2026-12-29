@@ -23,7 +23,7 @@ struct NavigationResult
 class NavigationWorker
 {
 public:
-    NavigationWorker() = default;
+    NavigationWorker();
     ~NavigationWorker();
     NavigationWorker(const NavigationWorker&) = delete;
     NavigationWorker& operator=(const NavigationWorker&) = delete;
