@@ -13,6 +13,7 @@
 #include "navigation_logic.h"
 
 struct AVFrame;
+struct AVPacket;
 
 struct NavigationResult
 {
@@ -55,7 +56,8 @@ private:
     };
 
     void Run() noexcept;
-    std::unique_ptr<NavigationResult> ProcessRequest(Request request);
+    std::unique_ptr<NavigationResult> ProcessRequest(Request request, AVPacket* packet, AVFrame* frame,
+        std::unique_ptr<AVFrame, void(*)(AVFrame*)>& lastFrame);
     std::thread worker_;
     std::unique_ptr<class DecoderSession> format_;
     std::atomic_bool cancelled_{ false };
