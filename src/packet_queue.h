@@ -74,7 +74,7 @@ public:
         item.bytes = packetBytes;
         bytes_ += packetBytes;
         lock.unlock();
-        condition_.notify_all();
+        condition_.notify_one();
         return true;
     }
 
@@ -92,7 +92,7 @@ public:
         bytes_ -= item.bytes;
         queue_.pop_front();
         lock.unlock();
-        condition_.notify_all();
+        condition_.notify_one();
         return true;
     }
 
