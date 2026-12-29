@@ -374,10 +374,13 @@ void AudioPlayback::TogglePause()
 
 void AudioPlayback::RequestStop()
 {
-    if (startGate_)
-        startGate_->RequestStop(stopping_);
-    else
-        stopping_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(pauseMutex_);
+        if (startGate_)
+            startGate_->RequestStop(stopping_);
+        else
+            stopping_.store(true);
+    }
     pauseCondition_.notify_all();
 }
 
