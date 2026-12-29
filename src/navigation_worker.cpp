@@ -169,6 +169,13 @@ bool NavigationWorker::Start(const std::wstring& path, double currentSeconds,
         try { error = message; } catch (...) {}
     };
 
+    std::unique_ptr<NavigationResult> result(new (std::nothrow) NavigationResult());
+    if (!result) {
+        setStartError(L"フレーム移動用のメモリを確保できませんでした。");
+        return false;
+    }
+    result->generation = generation;
+
     if (worker_.joinable() && !workerRunning_.load())
         worker_.join();
 
@@ -195,6 +202,7 @@ bool NavigationWorker::Start(const std::wstring& path, double currentSeconds,
         request.completedMessage = completedMessage;
         request.generation = generation;
         request.requestId = nextRequestId_++;
+        request.result = std::move(result);
         pendingRequest_ = std::move(request);
         requestPending_ = true;
     } catch (...) {
@@ -223,7 +231,7 @@ void NavigationWorker::Run() noexcept
 
             std::unique_ptr<NavigationResult> result;
             try {
-                result = ProcessRequest(request);
+                result = ProcessRequest(std::move(request));
             } catch (...) {
                 sessionReady_.store(false);
                 format_.reset();
@@ -273,10 +281,9 @@ void NavigationWorker::Run() noexcept
     workerRunning_.store(false);
 }
 
-std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(
-    const Request& request)
+std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request request)
 {
-    std::unique_ptr<NavigationResult> result(new (std::nothrow) NavigationResult());
+    std::unique_ptr<NavigationResult> result = std::move(request.result);
     if (!result)
         return nullptr;
     result->generation = request.generation;
