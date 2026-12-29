@@ -70,4 +70,6 @@ private:
     std::uint64_t awaitingAckId_ = 0;
     std::uint64_t nextRequestId_ = 1;
     std::wstring sessionPath_;
+    bool cursorValid_ = false;
+    std::int64_t cursorUs_ = 0;
 };
