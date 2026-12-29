@@ -129,60 +129,161 @@ NavigationWorker::~NavigationWorker()
     CancelAndJoin();
 }
 
-void NavigationWorker::JoinCompleted()
+void NavigationWorker::AcknowledgeResult(std::uint64_t requestId) noexcept
 {
-    if (worker_.joinable())
-        worker_.join();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (awaitingAck_ && awaitingAckId_ == requestId)
+            awaitingAck_ = false;
+    }
+    condition_.notify_all();
 }
 
 void NavigationWorker::CancelAndJoin()
 {
     cancelled_.store(true);
-    JoinCompleted();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopRequested_ = true;
+        requestPending_ = false;
+        awaitingAck_ = false;
+    }
+    condition_.notify_all();
+    if (worker_.joinable())
+        worker_.join();
+    sessionReady_.store(false);
     format_.reset();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopRequested_ = false;
+        awaitingAckId_ = 0;
+    }
 }
 
 bool NavigationWorker::Start(const std::wstring& path, double currentSeconds,
     NavigationKind kind, HWND notifyWindow, UINT completedMessage,
     std::uint64_t generation, std::wstring& error)
 {
-    JoinCompleted();
     error.clear();
     const auto setStartError = [&error](const wchar_t* message) noexcept {
-        try {
-            error = message;
-        } catch (...) {
-        }
+        try { error = message; } catch (...) {}
     };
 
-    std::unique_ptr<NavigationResult> result;
-    try {
-        result.reset(new (std::nothrow) NavigationResult());
-    } catch (...) {
-        setStartError(L"フレーム移動用のメモリを確保できませんでした。");
-        return false;
-    }
-    if (!result) {
-        setStartError(L"フレーム移動用のメモリを確保できませんでした。");
-        return false;
-    }
+    if (worker_.joinable() && !workerRunning_.load())
+        worker_.join();
 
-    result->generation = generation;
-    cancelled_.store(false);
     try {
-        worker_ = std::thread(&NavigationWorker::Run, this, std::move(result),
-            path, currentSeconds, kind, notifyWindow, completedMessage, generation);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!worker_.joinable()) {
+            cancelled_.store(false);
+            stopRequested_ = false;
+            requestPending_ = false;
+            awaitingAck_ = false;
+            workerRunning_.store(true);
+            try {
+                worker_ = std::thread(&NavigationWorker::Run, this);
+            } catch (...) {
+                workerRunning_.store(false);
+                throw;
+            }
+        }
+        Request request;
+        request.path = path;
+        request.currentSeconds = currentSeconds;
+        request.kind = kind;
+        request.notifyWindow = notifyWindow;
+        request.completedMessage = completedMessage;
+        request.generation = generation;
+        request.requestId = nextRequestId_++;
+        pendingRequest_ = std::move(request);
+        requestPending_ = true;
     } catch (...) {
-        setStartError(L"フレーム移動スレッドを開始できませんでした。");
+        setStartError(L"フレーム移動スレッドまたは要求を開始できませんでした。");
         return false;
     }
+    condition_.notify_all();
     return true;
 }
 
-void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
-    std::wstring path, double currentSeconds, NavigationKind kind,
-    HWND notifyWindow, UINT completedMessage, std::uint64_t generation)
+void NavigationWorker::Run() noexcept
 {
+    try {
+        for (;;) {
+            Request request;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                condition_.wait(lock, [&] {
+                    return stopRequested_ || requestPending_;
+                });
+                if (stopRequested_)
+                    break;
+                request = std::move(pendingRequest_);
+                requestPending_ = false;
+            }
+
+            std::unique_ptr<NavigationResult> result;
+            try {
+                result = ProcessRequest(request);
+            } catch (...) {
+                sessionReady_.store(false);
+                format_.reset();
+                result.reset(new (std::nothrow) NavigationResult());
+                if (result) {
+                    result->generation = request.generation;
+                    result->requestId = request.requestId;
+                    result->internalError = true;
+                }
+            }
+            if (!result || cancelled_.load())
+                continue;
+
+            result->requestId = request.requestId;
+            NavigationResult* posted = result.release();
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                awaitingAck_ = true;
+                awaitingAckId_ = request.requestId;
+            }
+            if (!PostMessageW(request.notifyWindow, request.completedMessage, 0,
+                reinterpret_cast<LPARAM>(posted))) {
+                delete posted;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    awaitingAck_ = false;
+                    stopRequested_ = true;
+                }
+                condition_.notify_all();
+                break;
+            }
+
+            std::unique_lock<std::mutex> lock(mutex_);
+            condition_.wait(lock, [&] {
+                return stopRequested_ ||
+                    (!awaitingAck_ && awaitingAckId_ == request.requestId);
+            });
+            if (stopRequested_)
+                break;
+        }
+    } catch (...) {
+        sessionReady_.store(false);
+        format_.reset();
+    }
+    sessionReady_.store(false);
+    format_.reset();
+    workerRunning_.store(false);
+}
+
+std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(
+    const Request& request)
+{
+    std::unique_ptr<NavigationResult> result(new (std::nothrow) NavigationResult());
+    if (!result)
+        return nullptr;
+    result->generation = request.generation;
+    const std::wstring& path = request.path;
+    const double currentSeconds = request.currentSeconds;
+    const NavigationKind kind = request.kind;
+
     try {
 
     const auto fail = [&](const std::wstring& message) {
@@ -191,8 +292,12 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
     };
 
     {
-        if (!format_)
+        if (!format_ || (format_->Get() && sessionPath_ != path)) {
+            format_.reset();
+            sessionReady_.store(false);
             format_ = std::make_unique<DecoderSession>();
+            sessionPath_ = path;
+        }
         DecoderSession& format = *format_;
         int code = 0;
         if (!format.Get()) {
@@ -201,6 +306,8 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                 fail(L"フレーム移動用に動画を開けません: " + AvError(code));
             } else if ((code = format.FindStreamInfo()) < 0) {
                 fail(L"動画情報を読み取れません: " + AvError(code));
+            } else {
+                sessionReady_.store(true);
             }
         }
         if (!result->error.empty()) {
@@ -410,17 +517,21 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
         }
     }
 
+
     } catch (...) {
         result->success = false;
         result->internalError = true;
         format_.reset();
+        sessionReady_.store(false);
     }
 
-    if (!result->success || cancelled_.load())
+    if (!result->success || cancelled_.load()) {
         format_.reset();
-    if (cancelled_.load()) return;
-    NavigationResult* posted = result.release();
-    if (!PostMessageW(notifyWindow, completedMessage, 0,
-        reinterpret_cast<LPARAM>(posted)))
-        delete posted;
+        sessionReady_.store(false);
+    }
+    if (cancelled_.load())
+        return nullptr;
+    if (format_ && format_->Get())
+        sessionReady_.store(true);
+    return result;
 }
