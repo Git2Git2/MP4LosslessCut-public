@@ -402,15 +402,21 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                     ? std::numeric_limits<std::int64_t>::min()
                                     : targetTimestamp - prerollTicks;
                             }
+                            const bool forward = kind == NavigationKind::NextFrame ||
+                                kind == NavigationKind::NextKeyframe;
+                            const bool reuse = forward && cursorValid && cursorUs >= 0 &&
+                                targetUs >= cursorUs && targetUs - cursorUs <= 1500000;
                             if (!result->error.empty()) {
                                 // A required timestamp (notably stream duration for
                                 // last-frame navigation) was unavailable.
-                            } else if (!((kind == NavigationKind::NextFrame || kind == NavigationKind::NextKeyframe) && cursorValid && targetUs > cursorUs && targetUs - cursorUs <= 1500000) && format.SeekFrame(videoIndex, seekTimestamp, AVSEEK_FLAG_BACKWARD) < 0) {
+                            } else if (!reuse && format.SeekFrame(videoIndex, seekTimestamp, AVSEEK_FLAG_BACKWARD) < 0) {
                                 fail(L"現在位置付近へ移動できませんでした。");
                             } else {
-                                const bool forward = kind == NavigationKind::NextFrame || kind == NavigationKind::NextKeyframe;
-                                const bool reuse = forward && cursorValid && targetUs > cursorUs && targetUs - cursorUs <= 1500000;
-                                if (!reuse) { format.FlushDecoderBuffers(); cursorValid = true; cursorUs = std::numeric_limits<std::int64_t>::min(); }
+                                if (!reuse) {
+                                    format.FlushDecoderBuffers();
+                                    cursorValid = true;
+                                    cursorUs = std::numeric_limits<std::int64_t>::min();
+                                }
                                 bool stopAfterPacket = false;
                                 bool selected = false;
                                 std::int64_t selectedUs = 0;
@@ -426,7 +432,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                     const std::int64_t absoluteUs = av_rescale_q(
                                         pts, stream->time_base, AV_TIME_BASE_Q);
                                     const std::int64_t frameUs = absoluteUs - originUs;
-                                    if (cursorUs != std::numeric_limits<std::int64_t>::min() && frameUs < cursorUs) cursorValid = false;
+                                    if (cursorUs != std::numeric_limits<std::int64_t>::min() && frameUs <= cursorUs) cursorValid = false;
                                     cursorUs = frameUs;
                                     const bool decodedKeyframe =
                                         (decoded->flags & AV_FRAME_FLAG_KEY) != 0;
@@ -508,6 +514,10 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                         : L"選択フレームの画素形式には対応していません。");
                                 }
 
+                                // A later frame from the same packet cannot be replayed.
+                                // Reuse only when the displayed frame is also the decode cursor.
+                                if (forward && (!selected || selectedUs != cursorUs))
+                                    cursorValid = false;
                                 if (cancelled_.load()) {
                                     fail(L"フレーム移動はキャンセルされました。");
                                 } else if (!selected) {
