@@ -34,6 +34,7 @@ public:
         const std::atomic_bool* audioClockActive, double startSeconds,
         PlaybackStartGate* startGate, VideoRenderer* renderer, std::wstring& error);
     void TogglePause();
+    void NotifyAudioClockChanged();
     void RequestStop();
     void Join();
     void Stop();
@@ -53,6 +54,7 @@ private:
     std::atomic<double> positionSeconds_{ 0.0 };
     std::mutex mutex_;
     std::condition_variable condition_;
+    std::uint64_t audioClockGeneration_ = 0;
     bool paused_ = false;
     bool waitingForFrame_ = false;
     bool framePresentationFailed_ = false;

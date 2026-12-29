@@ -100,6 +100,15 @@ bool VideoPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
     return true;
 }
 
+void VideoPlayback::NotifyAudioClockChanged()
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++audioClockGeneration_;
+    }
+    condition_.notify_one();
+}
+
 void VideoPlayback::TogglePause()
 {
     {
@@ -344,6 +353,11 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                 if (stopping_.load()) break;
             }
 
+            std::uint64_t observedAudioClockGeneration = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                observedAudioClockGeneration = audioClockGeneration_;
+            }
             const bool useAudioClock = audioClock_ && audioClockActive_ &&
                 audioClockActive_->load();
             if (useAudioClock) {
@@ -369,8 +383,13 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
             if (timeReached) break;
 
             std::unique_lock<std::mutex> lock(mutex_);
-            const auto interrupted = [&] { return stopping_.load() || paused_; };
-            if (!useAudioClock && stableFallbackClock) {
+            const auto interrupted = [&] {
+                return stopping_.load() || paused_ ||
+                    audioClockGeneration_ != observedAudioClockGeneration;
+            };
+            if (useAudioClock) {
+                condition_.wait(lock, interrupted);
+            } else if (stableFallbackClock) {
                 const auto deadline = fallbackStart +
                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::duration<double>(targetSeconds));

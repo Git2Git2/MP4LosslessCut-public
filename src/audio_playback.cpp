@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 
 #include "audio_playback.h"
+#include "video_playback.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -336,7 +337,7 @@ AudioPlayback::~AudioPlayback() { Stop(); }
 
 bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
     AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds,
-    PlaybackStartGate* startGate, std::wstring& error)
+    PlaybackStartGate* startGate, VideoPlayback* videoPlayback, std::wstring& error)
 {
     Stop();
     if (!packets || !parameters) {
@@ -347,6 +348,7 @@ bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
     paused_.store(false);
     clockSeconds_.store(startSeconds);
     startGate_ = startGate;
+    videoPlayback_ = videoPlayback;
     if (startGate_)
         startGate_->SetAudioClockActive(clockActive_, false);
     else
@@ -357,7 +359,8 @@ bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
             timeBase, streamStartTimestamp, startSeconds);
     } catch (...) {
         packets_ = nullptr;
-        error = L"音声再生スレッドを開始できません。";
+        videoPlayback_ = nullptr;
+        error = L"音声再生スレッドを開始できません。"
         return false;
     }
     return true;
@@ -388,6 +391,7 @@ void AudioPlayback::Join()
 {
     if (worker_.joinable()) worker_.join();
     startGate_ = nullptr;
+    videoPlayback_ = nullptr;
     packets_ = nullptr;
 }
 
@@ -655,6 +659,8 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                 const uint64_t playedFrames = submittedFrames > currentPadding
                     ? submittedFrames - currentPadding : 0;
                 clockSeconds_.store(startSeconds + static_cast<double>(playedFrames) / mixFormat.value->nSamplesPerSec);
+                if (videoPlayback_)
+                    videoPlayback_->NotifyAudioClockChanged();
             }
             if (inputEnded && decoderFlushed && queuedBytes() == 0 && currentPadding == 0)
                 break;
@@ -667,18 +673,24 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         startGate_->SetAudioClockActive(clockActive_, false);
     else
         clockActive_.store(false);
+    if (videoPlayback_)
+        videoPlayback_->NotifyAudioClockChanged();
     if (clientStarted) audioClient->Stop();
     } catch (const std::exception&) {
         if (startGate_)
             startGate_->SetAudioClockActive(clockActive_, false);
         else
             clockActive_.store(false);
+        if (videoPlayback_)
+            videoPlayback_->NotifyAudioClockChanged();
         AudioDiagnostic(L"worker caught a standard C++ exception");
     } catch (...) {
         if (startGate_)
             startGate_->SetAudioClockActive(clockActive_, false);
         else
             clockActive_.store(false);
+        if (videoPlayback_)
+            videoPlayback_->NotifyAudioClockChanged();
         AudioDiagnostic(L"worker caught an unknown exception");
     }
 }

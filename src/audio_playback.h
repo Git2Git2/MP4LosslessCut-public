@@ -15,6 +15,8 @@ extern "C" {
 #include "packet_queue.h"
 #include "playback_start_gate.h"
 
+class VideoPlayback;
+
 class AudioPlayback
 {
 public:
@@ -25,7 +27,8 @@ public:
 
     bool Start(PacketQueue* packets, AVCodecParameters* parameters,
         AVRational timeBase, std::int64_t streamStartTimestamp,
-        double startSeconds, PlaybackStartGate* startGate, std::wstring& error);
+        double startSeconds, PlaybackStartGate* startGate,
+        VideoPlayback* videoPlayback, std::wstring& error);
     void TogglePause();
     void RequestStop();
     void Join();
@@ -44,5 +47,6 @@ private:
     std::atomic<double> clockSeconds_{ 0.0 };
     std::atomic_bool clockActive_{ false };
     PlaybackStartGate* startGate_ = nullptr;
+    VideoPlayback* videoPlayback_ = nullptr;
     PacketQueue* packets_ = nullptr;
 };

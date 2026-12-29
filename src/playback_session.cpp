@@ -196,7 +196,7 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                 if (!audio_.Start(&audioPackets_, audioParameters.value,
                     audioStream->time_base,
                     audioStream->start_time != AV_NOPTS_VALUE ? audioStream->start_time : 0,
-                    startSeconds, startGate, audioError)) {
+                    startSeconds, startGate, &video_, audioError)) {
                     audioEnabled = false;
                     if (startGate) {
                         startGate->SetAudioStartup(false, true);
