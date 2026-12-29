@@ -358,6 +358,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                     AVCodecContext* codec = format.GetDecoder();
                         static thread_local bool cursorValid = false;
                         static thread_local std::int64_t cursorUs = 0;
+                        if (!decoderReady) cursorValid = false;
                         std::int64_t& cursorUs = cursorUs_;
                         const std::int64_t origin = stream->start_time != AV_NOPTS_VALUE
                             ? stream->start_time : 0;
@@ -479,6 +480,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                     videoIndex, codec, packet.value, frame.value,
                                     [&] { return cancelled_.load(); },
                                     [&] { return stopAfterPacket; }, inspectFrame);
+                                if (packetLoop.status == VideoPacketLoopStatus::EndOfFile || cancelled_.load() || !result->error.empty()) cursorValid = false;
                                 if (packetLoop.decoderFailure) {
                                     fail(packetLoop.error == AVERROR(EAGAIN)
                                         ? L"映像デコーダーの処理順序を確認できません。"
