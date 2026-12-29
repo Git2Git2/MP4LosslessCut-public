@@ -220,10 +220,9 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
     bool audioClockWasActive = false;
     double lastAudioElapsed = 0.0;
     const double fallbackFrameSeconds = 1.0 / 30.0;
-    // Once startup reports no usable audio, the fallback clock cannot later
-    // switch to an audio clock. Only that stable case can sleep to a deadline.
-    const bool stableFallbackClock = !audioClock_ || !audioClockActive_ ||
-        (startGate_ && !startGate_->audioAvailable.load());
+    // This becomes stable only after startup has settled and audio is known
+    // to be unavailable, or after an active audio clock has stopped.
+    bool stableFallbackClock = !audioClock_ || !audioClockActive_;
 
     auto deliver = [&](AVFrame* decoded) -> bool {
         const int64_t pts = decoded->best_effort_timestamp;
@@ -326,6 +325,10 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                 Sleep(1);
         }
         if (!fallbackStarted) {
+            // The startup gate is released only after audio initialization has
+            // completed, so this is the first reliable no-audio determination.
+            if (startGate_ && !startGate_->audioAvailable.load())
+                stableFallbackClock = true;
             fallbackStart = std::chrono::steady_clock::now();
             fallbackStarted = true;
         }
@@ -343,11 +346,18 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
             if (useAudioClock) {
                 lastAudioElapsed = (std::max)(0.0, audioClock_->load() - audioClockOrigin_);
                 audioClockWasActive = true;
-            } else if (audioClockWasActive) {
-                fallbackStart = std::chrono::steady_clock::now() -
-                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                        std::chrono::duration<double>(lastAudioElapsed));
-                audioClockWasActive = false;
+            } else {
+                if (audioClockWasActive) {
+                    fallbackStart = std::chrono::steady_clock::now() -
+                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double>(lastAudioElapsed));
+                    audioClockWasActive = false;
+                    stableFallbackClock = true;
+                }
+                // Covers audio startup failure or a clock that stops before
+                // the first timing sample observes it as active.
+                if (startGate_ && !startGate_->audioAvailable.load())
+                    stableFallbackClock = true;
             }
             const bool timeReached = useAudioClock
                 ? lastAudioElapsed + 0.002 >= targetSeconds
