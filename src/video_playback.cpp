@@ -111,7 +111,10 @@ void VideoPlayback::TogglePause()
 
 void VideoPlayback::RequestStop()
 {
-    stopping_.store(true);
+    if (startGate_)
+        startGate_->RequestStop(stopping_);
+    else
+        stopping_.store(true);
     condition_.notify_all();
 }
 
@@ -160,13 +163,12 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         ~StartupStatus()
         {
             if (gate && !ready) {
-                gate->videoFailed.store(true);
-                gate->videoReady.store(true);
+                gate->SetVideoStartup(true, true);
             }
         }
         void MarkReady()
         {
-            if (gate) gate->videoReady.store(true);
+            if (gate) gate->SetVideoStartup(true, false);
             ready = true;
         }
     } startup{ startGate_ };
@@ -310,8 +312,8 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         // Keep the existing startup gate semantics, including slow seeks.
         if (!startup.ready) {
             startup.MarkReady();
-            while (startGate_ && !stopping_.load() && !startGate_->released.load())
-                Sleep(2);
+            if (startGate_)
+                startGate_->WaitUntilReleased(stopping_);
             if (stopping_.load()) return false;
         }
 
@@ -320,9 +322,7 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
             // Hold the first video frame until the prepared audio clock actually
             // starts. This keeps the video timeline from running ahead while
             // the audio worker fills its initial output buffer.
-            while (!stopping_.load() && startGate_->audioAvailable.load() &&
-                !audioClockActive_->load())
-                Sleep(1);
+            startGate_->WaitForAudioClock(stopping_, *audioClockActive_);
         }
         if (!fallbackStarted) {
             // The startup gate is released only after audio initialization has
