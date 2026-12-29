@@ -95,18 +95,24 @@ NavigationWorker::~NavigationWorker()
     CancelAndJoin();
 }
 
+void NavigationWorker::JoinCompleted()
+{
+    if (worker_.joinable())
+        worker_.join();
+}
+
 void NavigationWorker::CancelAndJoin()
 {
     cancelled_.store(true);
-    if (worker_.joinable())
-        worker_.join();
+    JoinCompleted();
+    format_.reset();
 }
 
 bool NavigationWorker::Start(const std::wstring& path, double currentSeconds,
     NavigationKind kind, HWND notifyWindow, UINT completedMessage,
     std::uint64_t generation, std::wstring& error)
 {
-    CancelAndJoin();
+    JoinCompleted();
     error.clear();
     const auto setStartError = [&error](const wchar_t* message) noexcept {
         try {
@@ -151,12 +157,16 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
     };
 
     {
-        DecoderSession format;
-        int code = format.Open(path, AVIOInterruptCB{ InterruptAvio, &cancelled_ });
+        if (!format_)
+            format_ = std::make_unique<DecoderSession>();
+        DecoderSession& format = *format_;
+        int code = 0;
+        if (!format.Get()) {
+            code = format.Open(path, AVIOInterruptCB{ InterruptAvio, &cancelled_ });
+            if (code >= 0) code = format.FindStreamInfo();
+        }
         if (code < 0) {
             fail(L"フレーム移動用に動画を開けません: " + AvError(code));
-        } else if ((code = format.FindStreamInfo()) < 0) {
-            fail(L"動画情報を読み取れません: " + AvError(code));
         } else if (cancelled_.load()) {
             fail(L"フレーム移動はキャンセルされました。");
         } else {
@@ -177,14 +187,19 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
                 frame.value = av_frame_alloc();
                 if (kind == NavigationKind::LastFrame)
                     lastFrame.value = av_frame_alloc();
-                if (!decoder) {
+                bool decoderReady = format.GetDecoder() != nullptr;
+                if (!decoder && result->error.empty()) {
                     fail(L"この映像コーデックのデコーダーがありません。");
-                } else if (!packet.value || !frame.value ||
-                    (kind == NavigationKind::LastFrame && !lastFrame.value) ||
-                    format.PrepareDecoder(stream, decoder) < 0 ||
-                    format.OpenDecoder() < 0) {
+                } else if (!decoderReady && decoder &&
+                    format.PrepareDecoder(stream, decoder) >= 0) {
+                    format.GetDecoder()->thread_count = 1;
+                    decoderReady = format.OpenDecoder() >= 0;
+                }
+                if (result->error.empty() && (!packet.value || !frame.value ||
+                    (kind == NavigationKind::LastFrame && !lastFrame.value) || !decoderReady)) {
                     fail(L"フレーム移動用デコーダーを初期化できません。");
-                } else {
+                }
+                if (result->error.empty()) {
                     AVCodecContext* codec = format.GetDecoder();
                         const std::int64_t origin = stream->start_time != AV_NOPTS_VALUE
                             ? stream->start_time : 0;
@@ -354,8 +369,11 @@ void NavigationWorker::Run(std::unique_ptr<NavigationResult> result,
     } catch (...) {
         result->success = false;
         result->internalError = true;
+        format_.reset();
     }
 
+    if (!result->success || cancelled_.load())
+        format_.reset();
     if (cancelled_.load()) return;
     NavigationResult* posted = result.release();
     if (!PostMessageW(notifyWindow, completedMessage, 0,
