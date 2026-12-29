@@ -276,6 +276,7 @@ void NavigationWorker::Run() noexcept
         format_.reset();
     }
     sessionReady_.store(false);
+    cursorValid_ = false;
     format_.reset();
     workerRunning_.store(false);
 }
@@ -300,6 +301,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
     {
         if (!format_ || (format_->Get() && sessionPath_ != path)) {
             format_.reset();
+            cursorValid_ = false;
             sessionReady_.store(false);
             format_ = std::make_unique<DecoderSession>();
             sessionPath_ = path;
@@ -356,9 +358,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                 }
                 if (result->error.empty()) {
                     AVCodecContext* codec = format.GetDecoder();
-                        static thread_local bool cursorValid = false;
-                        static thread_local std::int64_t cursorUs = 0;
-                        if (!decoderReady) cursorValid = false;
+                        bool& cursorValid = cursorValid_;
                         std::int64_t& cursorUs = cursorUs_;
                         const std::int64_t origin = stream->start_time != AV_NOPTS_VALUE
                             ? stream->start_time : 0;
@@ -542,6 +542,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
     }
 
     if (!result->success || cancelled_.load()) {
+        cursorValid_ = false;
         format_.reset();
         sessionReady_.store(false);
     }
