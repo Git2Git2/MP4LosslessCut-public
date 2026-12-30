@@ -591,7 +591,7 @@ void VideoRenderer::TrimD3D11ViewCache()
     if (activeEntry && activeEntry->texture) {
         D3D11_TEXTURE2D_DESC sourceDesc{};
         activeEntry->texture->GetDesc(&sourceDesc);
-        if (sourceDesc.ArraySize >= 1) {
+        if (sourceDesc.ArraySize > 1) {
             D3D11_TEXTURE2D_DESC retainedDesc = sourceDesc;
             retainedDesc.ArraySize = 1;
             retainedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
