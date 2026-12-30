@@ -721,7 +721,7 @@ namespace
         g_playbackStartGate.Reset();
         g_playbackSession.SetPositionSeconds(startSeconds);
         if (!g_playbackSession.Start(g_sourcePath, window, kPlaybackFrameMessage,
-            startSeconds, &g_playbackStartGate, &g_videoRenderer, error)) {
+            startSeconds, g_playbackStartGate, &g_videoRenderer, error)) {
             g_playbackStartGate.Release();
             return false;
         }
