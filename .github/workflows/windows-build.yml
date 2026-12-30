@@ -49,7 +49,7 @@ jobs:
           # The vcpkg Windows port enables Media Foundation, but this application
           # uses D3D11VA for preview and WASAPI for audio output instead.
           string(REPLACE " --enable-mediafoundation" "" OPTIONS "${OPTIONS}")
-          string(APPEND OPTIONS " --disable-encoders --disable-decoders --enable-decoder=h264 --enable-decoder=hevc --enable-decoder=aac --enable-decoder=ac3 --enable-decoder=eac3")
+          string(APPEND OPTIONS " --disable-encoders --disable-decoders --enable-decoder=h264 --enable-decoder=hevc --enable-decoder=aac")
           string(APPEND OPTIONS " --disable-hwaccels --enable-hwaccel=h264_d3d11va2 --enable-hwaccel=hevc_d3d11va2 --disable-d3d12va --disable-dxva2")
           string(APPEND OPTIONS " --disable-parsers --enable-parser=h264 --enable-parser=hevc --enable-parser=ac3")
           string(APPEND OPTIONS " --disable-bsfs --enable-bsf=h264_mp4toannexb --enable-bsf=hevc_mp4toannexb --enable-bsf=aac_adtstoasc")
@@ -66,8 +66,6 @@ jobs:
             '--enable-decoder=h264',
             '--enable-decoder=hevc',
             '--enable-decoder=aac',
-            '--enable-decoder=ac3',
-            '--enable-decoder=eac3',
             '--disable-hwaccels',
             '--enable-hwaccel=h264_d3d11va2',
             '--enable-hwaccel=hevc_d3d11va2',
@@ -173,7 +171,7 @@ jobs:
           FFmpeg=9.1
           FFmpegFeatures=avcodec,avformat,swresample
           FFmpegEncoders=Disabled
-          FFmpegDecoders=h264,hevc,aac,ac3,eac3
+          FFmpegDecoders=h264,hevc,aac
           FFmpegHardwareAcceleration=h264_d3d11va2,hevc_d3d11va2
           FFmpegParsers=h264,hevc,ac3
           FFmpegBitstreamFilters=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc
@@ -190,7 +188,7 @@ jobs:
           FFmpeg project: https://ffmpeg.org/
           The FFmpeg libraries are dynamically linked DLLs and may be replaced independently.
           FFmpeg n9.1 corresponding source: https://github.com/FFmpeg/FFmpeg/tree/n9.1
-          This project disables FFmpeg encoders and limits enabled FFmpeg components to the MP4 editing, H.264/HEVC preview, and AAC/AC-3/E-AC-3 audio paths used by the application.
+          This project disables FFmpeg encoders and limits enabled FFmpeg components to the MP4 editing, H.264/HEVC preview, and AAC audio preview and AC-3/E-AC-3 packet-copy paths used by the application.
           FFmpeg license text and source are available from the upstream FFmpeg repository.
           "@ | Set-Content -LiteralPath "dist/THIRD-PARTY-NOTICES.txt" -Encoding utf8
 
