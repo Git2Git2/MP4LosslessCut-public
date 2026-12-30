@@ -42,6 +42,7 @@ private:
     std::mutex lifecycleMutex_;
     PacketQueue audioPackets_;
     PacketQueue videoPackets_;
+    bool audioQueueEventReady_ = false;
     AudioPlayback audio_;
     VideoPlayback video_;
 };
