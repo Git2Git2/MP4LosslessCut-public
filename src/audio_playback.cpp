@@ -386,10 +386,7 @@ void AudioPlayback::RequestStop()
 {
     {
         std::lock_guard<std::mutex> lock(pauseMutex_);
-        if (startGate_)
-            startGate_->RequestStop(stopping_);
-        else
-            stopping_.store(true);
+        startGate_->RequestStop(stopping_);
     }
     pauseCondition_.notify_all();
     if (controlEvent_) SetEvent(controlEvent_);
@@ -499,8 +496,7 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
     av_channel_layout_uninit(&inputLayout);
 
     startup.MarkReady(true);
-    if (startGate_)
-        startGate_->WaitUntilReleased(stopping_);
+    startGate_->WaitUntilReleased(stopping_);
     if (stopping_.load()) {
         return;
     }
@@ -707,10 +703,7 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
             videoPlayback_->NotifyAudioClockChanged();
         AudioDiagnostic(L"worker caught a standard C++ exception");
     } catch (...) {
-        if (startGate_)
-            startGate_->SetAudioClockActive(clockActive_, false);
-        else
-            clockActive_.store(false);
+        startGate_->SetAudioClockActive(clockActive_, false);
         if (videoPlayback_)
             videoPlayback_->NotifyAudioClockChanged();
         AudioDiagnostic(L"worker caught an unknown exception");
