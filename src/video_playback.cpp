@@ -388,17 +388,11 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::duration<double>(remainingSeconds));
                 condition_.wait_until(lock, deadline, interrupted);
-            } else if (stableFallbackClock) {
+            } else {
                 const auto deadline = fallbackStart +
                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::duration<double>(targetSeconds));
                 condition_.wait_until(lock, deadline, interrupted);
-            } else {
-                // A mandatory startup gate guarantees that the audio clock
-                // has started or audio has been declared unavailable.
-                condition_.wait_until(lock,
-                    fallbackStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                        std::chrono::duration<double>(targetSeconds)), interrupted);
             }
         }
         if (stopping_.load()) return false;
