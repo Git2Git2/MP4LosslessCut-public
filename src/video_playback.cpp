@@ -4,7 +4,7 @@
 
 #include "video_playback.h"
 #include "video_renderer.h"
-#include "d3d11_device.h"
+#include "d3d11_decoder.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -22,33 +22,6 @@ extern "C" {
 
 namespace
 {
-    bool HasD3D11DecoderConfig(const AVCodec* decoder)
-    {
-        if (!decoder) return false;
-        for (int index = 0;; ++index) {
-            const AVCodecHWConfig* config = avcodec_get_hw_config(decoder, index);
-            if (!config) break;
-            if (config->pix_fmt == AV_PIX_FMT_D3D11 &&
-                config->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
-                (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
-                return true;
-        }
-        return false;
-    }
-
-    AVPixelFormat SelectD3D11Format(AVCodecContext*, const AVPixelFormat* formats)
-    {
-        if (!formats) return AV_PIX_FMT_NONE;
-        for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format)
-            if (*format == AV_PIX_FMT_D3D11) return *format;
-        for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format) {
-            const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(*format);
-            if (descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL))
-                return *format;
-        }
-        return AV_PIX_FMT_NONE;
-    }
-
     std::wstring ErrorText(int code)
     {
         char buffer[AV_ERROR_MAX_STRING_SIZE]{};
@@ -187,28 +160,28 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
 
     int result = 0;
     const AVCodec* decoder = avcodec_find_decoder(parameters->codec_id);
+    SharedD3D11DecoderState hardwareState;
     AVCodecContext* codec = nullptr;
     PacketQueue::Item packet;
     AVFrame* frame = av_frame_alloc();
     AVFrame* displayFrame = av_frame_alloc();
-    AVBufferRef* sharedD3D11Device = nullptr;
     bool codecOpened = false;
+
     if (decoder && renderer &&
         (parameters->codec_id == AV_CODEC_ID_H264 ||
-            parameters->codec_id == AV_CODEC_ID_HEVC) &&
-        HasD3D11DecoderConfig(decoder))
-        sharedD3D11Device = CreateSharedD3D11Device(renderer);
-
-    if (decoder && sharedD3D11Device) {
+            parameters->codec_id == AV_CODEC_ID_HEVC)) {
         codec = avcodec_alloc_context3(decoder);
         if (codec && avcodec_parameters_to_context(codec, parameters) >= 0) {
             codec->pkt_timebase = timeBase;
-            codec->get_format = SelectD3D11Format;
-            codec->hw_device_ctx = av_buffer_ref(sharedD3D11Device);
-            if (codec->hw_device_ctx && avcodec_open2(codec, decoder, nullptr) >= 0)
+            const bool hardwareConfigured = ConfigureSharedD3D11Decoder(
+                codec, decoder, renderer, &hardwareState);
+            if (avcodec_open2(codec, decoder, nullptr) >= 0)
                 codecOpened = true;
+            if (!codecOpened || !hardwareConfigured)
+                avcodec_free_context(&codec);
+        } else {
+            avcodec_free_context(&codec);
         }
-        if (!codecOpened) avcodec_free_context(&codec);
     }
 
     // Fall back to software decoding if D3D11VA device or decoder setup fails.
@@ -220,7 +193,6 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                 codecOpened = true;
         }
     }
-    av_buffer_unref(&sharedD3D11Device);
     if (!codecOpened || !codec || !frame || !displayFrame) {
         av_frame_free(&displayFrame);
         av_frame_free(&frame);
