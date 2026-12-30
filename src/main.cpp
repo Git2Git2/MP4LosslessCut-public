@@ -9,8 +9,7 @@
 #include "media_probe.h"
 #include "boundary_interval.h"
 #include "video_renderer.h"
-#include "video_playback.h"
-#include "audio_playback.h"
+#include "playback_session.h"
 #include "navigation_worker.h"
 #include "seek_preview_worker.h"
 #include "lossless_export.h"
@@ -18,6 +17,8 @@
 extern "C"
 {
 #include <libavutil/log.h>
+#include <libavutil/frame.h>
+#include <libavutil/pixfmt.h>
 }
 
 #include <algorithm>
@@ -54,7 +55,7 @@ namespace
     constexpr UINT_PTR kNavigationRepeatTimerId = 2;
     constexpr UINT_PTR kSeekPreviewTimerId = 3;
     constexpr UINT_PTR kSeekPreviewIdleTimerId = 5;
-    constexpr UINT kSeekPreviewIdleTimeoutMs = 15000;
+    constexpr UINT kSeekPreviewIdleTimeoutMs = 5000;
     constexpr UINT_PTR kPlaybackStartupTimerId = 4;
     constexpr UINT kNavigationRepeatInitialDelayMs = 420;
     constexpr UINT kNavigationRepeatIntervalMs = 140;
@@ -106,6 +107,7 @@ namespace
     bool g_seekDragging = false;
     bool g_seekCommitHandled = false;
     SeekPreviewWorker g_seekPreviewWorker;
+    std::shared_ptr<AVFrame> g_seekPreviewDisplayedFrame;
     bool g_seekPreviewActive = false;
     bool g_seekPreviewPendingCommit = false;
     bool g_seekResumePlayback = false;
@@ -114,8 +116,7 @@ namespace
     double g_seekOriginalSeconds = 0.0;
     std::uint64_t g_seekPreviewSerial = 0;
     std::uint64_t g_seekPreviewDisplayedSerial = 0;
-    VideoPlayback g_playback;
-    AudioPlayback g_audioPlayback;
+    PlaybackSession g_playbackSession;
     PlaybackStartGate g_playbackStartGate;
     bool g_playbackStarting = false;
     bool g_playbackActive = false;
@@ -218,12 +219,12 @@ namespace
         // but frozen at its pre-pause position. The displayed video position
         // is authoritative until playback is actively advancing again.
         if (!g_playbackActive || g_playbackPaused || g_seekPreviewActive)
-            return g_playback.PositionSeconds();
+            return g_playbackSession.PositionSeconds();
 
-        const auto* audioActive = g_audioPlayback.ClockActiveSource();
+        const auto* audioActive = g_playbackSession.ClockActiveSource();
         if (audioActive && audioActive->load())
-            return g_audioPlayback.ClockSource()->load();
-        return g_playback.PositionSeconds();
+            return g_playbackSession.ClockSource()->load();
+        return g_playbackSession.PositionSeconds();
     }
 
     void ResetTimeLabel()
@@ -346,8 +347,9 @@ namespace
         g_boundaryA = BoundaryPoint{};
         g_boundaryB = BoundaryPoint{};
         g_displayedFramePoint = BoundaryPoint{};
-        g_playback.SetPositionSeconds(0.0);
+        g_playbackSession.SetPositionSeconds(0.0);
         g_videoRenderer.ReleaseFrameResources();
+        g_seekPreviewDisplayedFrame.reset();
         ResetTimeLabel();
         if (window)
             SetWindowTextW(window, L"無劣化 MP4 カット");
@@ -390,27 +392,32 @@ namespace
         if (!g_videoLoaded || g_isLoading || g_sourcePath.empty())
             return;
 
-        // PositionSeconds tracks the frame currently handed to the UI, unlike
-        // the audio clock which may be slightly ahead of the displayed image.
+        // Keep the demuxer and decoder open across successful requests in
+        // one held navigation gesture. All other operations cancel the session.
+        const bool reuseSession = g_navigationWorker.HasSession();
         const double currentSeconds = (std::clamp)(
-            g_playback.PositionSeconds(), 0.0, g_durationSeconds);
-        CancelNavigation(window);
-        StopSeekPreview(window);
-        CancelPlaybackStartup(window);
-        g_playback.Stop();
-        g_audioPlayback.Stop();
-        DiscardQueuedPlaybackMessages(window);
+            g_playbackSession.PositionSeconds(), 0.0, g_durationSeconds);
+        if (!reuseSession) {
+            CancelNavigation(window);
+            StopSeekPreview(window);
+            CancelPlaybackStartup(window);
+            g_playbackSession.Stop();
+            g_videoRenderer.TrimD3D11ViewCache();
+            DiscardQueuedPlaybackMessages(window);
 
-        g_playbackActive = false;
-        g_playbackPaused = false;
-        UpdatePlaybackTimer(window);
-        SetWindowTextW(g_playButton, L"再生");
+            g_playbackActive = false;
+            g_playbackPaused = false;
+            UpdatePlaybackTimer(window);
+            SetWindowTextW(g_playButton, L"再生");
+        }
         std::wstring error;
         g_navigationActive = true;
         if (!g_navigationWorker.Start(g_sourcePath, currentSeconds, kind,
             window, kNavigationCompletedMessage, g_navigationGeneration, error)) {
             g_navigationActive = false;
-            SetStatusMessage( error.c_str());
+            StopNavigationRepeat(window);
+            SetStatusMessage(error.c_str());
+            UpdateBoundaryUi();
             return;
         }
         UpdateBoundaryUi();
@@ -419,29 +426,73 @@ namespace
     void HandleNavigationCompleted(NavigationResult* result)
     {
         std::unique_ptr<NavigationResult> owned(result);
-        if (!owned || owned->generation != g_navigationGeneration)
+        if (!owned)
             return;
-        g_navigationWorker.CancelAndJoin();
+        struct ResultAckGuard {
+            NavigationWorker& worker;
+            std::uint64_t requestId;
+            ~ResultAckGuard() { worker.AcknowledgeResult(requestId); }
+        } ack{ g_navigationWorker, owned->requestId };
+        if (owned->generation != g_navigationGeneration)
+            return;
         g_navigationActive = false;
 
         if (!owned->success) {
+            StopNavigationRepeat(GetParent(g_playButton));
             if (owned->internalError) {
                 SetStatusMessage(L"フレーム移動中に予期しないエラーが発生しました。");
             } else if (!owned->error.empty() &&
                 owned->error != L"フレーム移動はキャンセルされました。") {
-                SetStatusMessage( owned->error.c_str());
+                SetStatusMessage(owned->error.c_str());
             }
             UpdateBoundaryUi();
             return;
         }
 
         std::wstring renderError;
-        if (!g_videoRenderer.SetFrame(owned->frame, renderError)) {
-            SetStatusMessage( renderError.c_str());
+        bool rendered = false;
+        if (owned->avFrame) {
+            const AVFrame* cpu = owned->avFrame.get();
+            const auto format = static_cast<AVPixelFormat>(cpu->format);
+            const int chromaWidth = (cpu->width + 1) / 2;
+            if ((format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) &&
+                IsSupportedFrameSize(cpu->width, cpu->height) &&
+                cpu->data[0] && cpu->data[1] && cpu->data[2] &&
+                cpu->linesize[0] >= cpu->width &&
+                cpu->linesize[1] >= chromaWidth &&
+                cpu->linesize[2] >= chromaWidth) {
+                VideoFrameView view{};
+                view.width = owned->frame.width;
+                view.height = owned->frame.height;
+                view.fullRange = owned->frame.fullRange;
+                view.bt709 = owned->frame.bt709;
+                view.timestampValid = owned->frame.timestampValid;
+                view.pts = owned->frame.pts;
+                view.timeBaseNum = owned->frame.timeBaseNum;
+                view.timeBaseDen = owned->frame.timeBaseDen;
+                view.seconds = owned->frame.seconds;
+                view.planes[0] = cpu->data[0];
+                view.planes[1] = cpu->data[1];
+                view.planes[2] = cpu->data[2];
+                view.strides[0] = cpu->linesize[0];
+                view.strides[1] = cpu->linesize[1];
+                view.strides[2] = cpu->linesize[2];
+                rendered = g_videoRenderer.SetFrame(view, renderError);
+            } else {
+                renderError = L"CPUプレビュー映像の形式が不正です。";
+            }
+        } else {
+            rendered = g_videoRenderer.SetFrame(owned->frame, renderError);
+        }
+        if (!rendered) {
+            StopNavigationRepeat(GetParent(g_playButton));
+            SetStatusMessage(renderError.c_str());
             UpdateBoundaryUi();
             return;
         }
-        g_playback.SetPositionSeconds(owned->seconds);
+        if (!g_repeatHeld)
+            g_navigationWorker.CancelAndJoin();
+        g_playbackSession.SetPositionSeconds(owned->seconds);
         g_displayedFramePoint = BoundaryPoint{};
         if (owned->frame.timestampValid) {
             g_displayedFramePoint.valid = true;
@@ -532,8 +583,8 @@ namespace
         StopSeekPreview(window);
         CancelNavigation(window);
         CancelPlaybackStartup(window);
-        g_playback.Stop();
-        g_audioPlayback.Stop();
+        g_playbackSession.Stop();
+        g_videoRenderer.TrimD3D11ViewCache();
         DiscardQueuedPlaybackMessages(window);
         g_playbackActive = false;
         g_playbackPaused = false;
@@ -625,26 +676,21 @@ namespace
     {
         KillTimer(window, kPlaybackStartupTimerId);
         g_playbackStarting = false;
-        g_playbackStartGate.released.store(true);
+        g_playbackStartGate.Release();
     }
 
     bool StartPlaybackWorkers(HWND window, double startSeconds, std::wstring& error)
     {
         // Join any previous workers before resetting their shared startup gate.
         CancelPlaybackStartup(window);
-        g_playback.Stop();
+        g_playbackSession.Stop();
         DiscardQueuedPlaybackMessages(window);
-        g_audioPlayback.Stop();
+        g_videoRenderer.TrimD3D11ViewCache();
         g_playbackStartGate.Reset();
-        g_playback.SetPositionSeconds(startSeconds);
-        if (!g_audioPlayback.Start(g_sourcePath, startSeconds,
-            &g_playbackStartGate, error))
-            return false;
-        if (!g_playback.Start(g_sourcePath, window, kPlaybackFrameMessage,
-            g_audioPlayback.ClockSource(), g_audioPlayback.ClockActiveSource(),
-            startSeconds, &g_playbackStartGate, error)) {
-            g_playbackStartGate.released.store(true);
-            g_audioPlayback.Stop();
+        g_playbackSession.SetPositionSeconds(startSeconds);
+        if (!g_playbackSession.Start(g_sourcePath, window, kPlaybackFrameMessage,
+            startSeconds, &g_playbackStartGate, &g_videoRenderer, error)) {
+            g_playbackStartGate.Release();
             return false;
         }
         g_playbackStarting = true;
@@ -657,9 +703,8 @@ namespace
         if (!g_playbackStarting) return;
         if (g_playbackStartGate.videoFailed.load()) {
             CancelPlaybackStartup(window);
-            g_playback.Stop();
+            g_playbackSession.Stop();
             DiscardQueuedPlaybackMessages(window);
-            g_audioPlayback.Stop();
             g_playbackActive = false;
             g_playbackPaused = false;
             UpdatePlaybackTimer(window);
@@ -670,7 +715,7 @@ namespace
         }
         if (g_playbackStartGate.videoReady.load() &&
             g_playbackStartGate.audioReady.load()) {
-            g_playbackStartGate.released.store(true);
+            g_playbackStartGate.Release();
             KillTimer(window, kPlaybackStartupTimerId);
             g_playbackStarting = false;
             SetStatusMessage(L"");
@@ -689,6 +734,10 @@ namespace
         while (PeekMessageW(&stale, window, kSeekPreviewFrameMessage,
             kSeekPreviewFrameMessage, PM_REMOVE))
             delete reinterpret_cast<SeekPreviewResult*>(stale.lParam);
+        if (g_seekPreviewDisplayedFrame) {
+            g_videoRenderer.TrimD3D11ViewCache();
+            g_seekPreviewDisplayedFrame.reset();
+        }
     }
 
     void CloseLoadedVideo(HWND window)
@@ -700,8 +749,7 @@ namespace
         StopSeekPreview(window);
         CancelNavigation(window);
         CancelPlaybackStartup(window);
-        g_playback.Stop();
-        g_audioPlayback.Stop();
+        g_playbackSession.Stop();
         DiscardQueuedPlaybackMessages(window);
 
         g_playbackActive = false;
@@ -717,7 +765,7 @@ namespace
 
     bool RestoreSeekPlayback(HWND window)
     {
-        g_playback.SetPositionSeconds(g_seekOriginalSeconds);
+        g_playbackSession.SetPositionSeconds(g_seekOriginalSeconds);
         if (g_seekResumePlayback) {
             std::wstring error;
             if (!StartPlaybackWorkers(window, g_seekOriginalSeconds, error)) {
@@ -747,15 +795,15 @@ namespace
         if (g_seekPreviewActive) return true;
         if (!g_videoLoaded || g_sourcePath.empty()) return false;
         KillTimer(window, kSeekPreviewIdleTimerId);
-        g_seekOriginalSeconds = (std::clamp)(g_playback.PositionSeconds(),
+        g_seekOriginalSeconds = (std::clamp)(g_playbackSession.PositionSeconds(),
             0.0, g_durationSeconds);
         g_seekResumePlayback = g_playbackActive && !g_playbackPaused;
         g_seekWasPaused = g_playbackActive && g_playbackPaused;
         g_seekPreviewPendingCommit = false;
         CancelNavigation(window);
         CancelPlaybackStartup(window);
-        g_playback.Stop();
-        g_audioPlayback.Stop();
+        g_playbackSession.Stop();
+        g_videoRenderer.TrimD3D11ViewCache();
         DiscardQueuedPlaybackMessages(window);
         g_playbackActive = false;
         g_playbackPaused = false;
@@ -763,7 +811,7 @@ namespace
 
         std::wstring error;
         if (!g_seekPreviewWorker.Start(g_sourcePath, window,
-            kSeekPreviewFrameMessage, error)) {
+            kSeekPreviewFrameMessage, &g_videoRenderer, error)) {
             RestoreSeekPlayback(window);
             SetStatusMessage(error.empty()
                 ? L"シークプレビューを開始できませんでした。" : error.c_str());
@@ -791,6 +839,21 @@ namespace
     {
         std::unique_ptr<SeekPreviewResult> owned(result);
         if (!owned) return;
+        struct PresentationAck
+        {
+            SeekPreviewWorker* worker = nullptr;
+            bool pending = false;
+            std::uint64_t serial = 0;
+            void Send()
+            {
+                if (pending && worker) {
+                    pending = false;
+                    worker->AcknowledgeFrame(serial);
+                }
+            }
+            ~PresentationAck() { Send(); }
+        } presentationAck{ &g_seekPreviewWorker,
+            static_cast<bool>(owned->gpuFrame) || static_cast<bool>(owned->cpuFrame), owned->serial };
         if (!owned->success) {
             if (!g_seekPreviewActive || !g_videoLoaded ||
                 (!owned->workerFailed && owned->serial != 0 &&
@@ -821,13 +884,66 @@ namespace
         g_seekPreviewDisplayedSerial = owned->serial;
 
         std::wstring renderError;
-        if (!g_videoRenderer.SetFrame(owned->frame, renderError)) {
+        bool rendered = false;
+        if (owned->gpuFrame) {
+            AVFrame* gpu = owned->gpuFrame.get();
+            if (gpu->format == AV_PIX_FMT_D3D11 && gpu->data[0]) {
+                rendered = g_videoRenderer.SetD3D11Frame(
+                    reinterpret_cast<ID3D11Texture2D*>(gpu->data[0]),
+                    static_cast<UINT>(reinterpret_cast<std::uintptr_t>(gpu->data[1])),
+                    owned->frame.width, owned->frame.height,
+                    owned->frame.fullRange, owned->frame.bt709, renderError);
+            } else {
+                renderError = L"D3D11プレビュー映像の形式が不正です。";
+            }
+            if (rendered)
+                g_seekPreviewDisplayedFrame = std::move(owned->gpuFrame);
+        } else if (owned->cpuFrame) {
+            const AVFrame* cpu = owned->cpuFrame.get();
+            const auto format = static_cast<AVPixelFormat>(cpu->format);
+            if ((format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) &&
+                IsSupportedFrameSize(cpu->width, cpu->height) &&
+                cpu->data[0] && cpu->data[1] && cpu->data[2] &&
+                cpu->linesize[0] >= cpu->width &&
+                cpu->linesize[1] >= (cpu->width + 1) / 2 &&
+                cpu->linesize[2] >= (cpu->width + 1) / 2) {
+                VideoFrameView view{};
+                view.width = cpu->width;
+                view.height = cpu->height;
+                view.fullRange = owned->frame.fullRange;
+                view.bt709 = owned->frame.bt709;
+                view.timestampValid = owned->frame.timestampValid;
+                view.pts = owned->frame.pts;
+                view.timeBaseNum = owned->frame.timeBaseNum;
+                view.timeBaseDen = owned->frame.timeBaseDen;
+                view.seconds = owned->frame.seconds;
+                view.planes[0] = cpu->data[0];
+                view.planes[1] = cpu->data[1];
+                view.planes[2] = cpu->data[2];
+                view.strides[0] = cpu->linesize[0];
+                view.strides[1] = cpu->linesize[1];
+                view.strides[2] = cpu->linesize[2];
+                rendered = g_videoRenderer.SetFrame(view, renderError);
+            } else {
+                renderError = L"CPUプレビュー映像の形式が不正です。";
+            }
+            if (rendered)
+                g_seekPreviewDisplayedFrame.reset();
+        } else {
+            rendered = g_videoRenderer.SetFrame(owned->frame, renderError);
+            if (rendered)
+                g_seekPreviewDisplayedFrame.reset();
+        }
+        if (!rendered) {
             WriteDiagnostic(L"Seek preview: renderer rejected decoded frame");
             SetStatusMessage(renderError.c_str());
             return;
         }
+        // Release the worker before commit handling can stop the preview from
+        // inside this UI callback.
+        presentationAck.Send();
 
-        g_playback.SetPositionSeconds(owned->seconds);
+        g_playbackSession.SetPositionSeconds(owned->seconds);
         g_displayedFramePoint = BoundaryPoint{};
         if (owned->frame.timestampValid) {
             g_displayedFramePoint.valid = true;
@@ -861,6 +977,7 @@ namespace
             // SetFrame has uploaded the preview pixels to D3D11; release the
             // temporary CPU-side YUV buffers before starting playback workers.
             owned->frame = VideoFrame{};
+            owned->cpuFrame.reset();
 
             std::wstring startError;
             if (StartPlaybackWorkers(GetParent(g_seekBar), owned->seconds, startError)) {
@@ -868,8 +985,7 @@ namespace
                 SetWindowTextW(g_playButton, L"一時停止");
             } else {
                 CancelPlaybackStartup(GetParent(g_seekBar));
-                g_audioPlayback.Stop();
-                g_playback.Stop();
+                g_playbackSession.Stop();
                 DiscardQueuedPlaybackMessages(GetParent(g_seekBar));
                 SetWindowTextW(g_playButton, L"再生");
                 SetStatusMessage(startError.c_str());
@@ -1001,10 +1117,17 @@ namespace
 
     void HandlePlaybackFrame()
     {
-        const VideoFrameView* frame = g_playback.PendingFrameView();
+        const VideoFrameView* frame = g_playbackSession.PendingFrameView();
+        bool rendered = true;
         if (frame) {
             std::wstring error;
-            if (!g_videoRenderer.SetFrame(*frame, error)) {
+            rendered = frame->d3d11
+                ? g_videoRenderer.SetD3D11Frame(
+                    static_cast<ID3D11Texture2D*>(frame->d3d11Texture),
+                    static_cast<UINT>(frame->d3d11ArraySlice),
+                    frame->width, frame->height, frame->fullRange, frame->bt709, error)
+                : g_videoRenderer.SetFrame(*frame, error);
+            if (!rendered) {
                 SetStatusMessage(error.c_str());
             } else if (frame->timestampValid) {
                 g_displayedFramePoint.valid = true;
@@ -1013,16 +1136,16 @@ namespace
                 g_displayedFramePoint.seconds = frame->seconds;
             }
         }
-        // SetFrame's UpdateSubresource calls have consumed the source pointers.
-        // Only now may the playback worker unref and reuse its AVFrame storage.
-        g_playback.FramePresented();
+        // Stop this worker if the renderer cannot present a hardware frame.
+        // The AVFrame remains referenced until this acknowledgement is received.
+        g_playbackSession.FramePresented(frame == nullptr || rendered);
     }
 
     void StartOrTogglePlayback(HWND window)
     {
         if (g_sourcePath.empty() || g_isLoading) return;
         double startSeconds = (std::clamp)(
-            g_playback.PositionSeconds(), 0.0, g_durationSeconds);
+            g_playbackSession.PositionSeconds(), 0.0, g_durationSeconds);
         if (g_seekPreviewActive) {
             // Use the latest requested seek target, not the last decoded frame
             // or a trackbar thumb that may be refreshed by the playback timer.
@@ -1049,8 +1172,7 @@ namespace
             UpdatePlaybackTimer(window);
             UpdateTimelineUi(CurrentPlaybackPositionSeconds());
         } else {
-            g_playback.TogglePause();
-            g_audioPlayback.TogglePause();
+            g_playbackSession.TogglePause();
             g_playbackPaused = !g_playbackPaused;
             SetWindowTextW(g_playButton, g_playbackPaused ? L"再開" : L"一時停止");
             UpdatePlaybackTimer(window);
@@ -1097,9 +1219,8 @@ namespace
         UpdateBoundaryUi();
 
         CancelPlaybackStartup(window);
-        g_playback.Stop();
-        g_playback.SetPositionSeconds(0.0);
-        g_audioPlayback.Stop();
+        g_playbackSession.Stop();
+        g_playbackSession.SetPositionSeconds(0.0);
         DiscardQueuedPlaybackMessages(window);
         g_playbackActive = false;
         g_playbackPaused = false;
@@ -1220,6 +1341,8 @@ namespace
         KillTimer(window, kNavigationRepeatTimerId);
         g_repeatHeld = false;
         g_repeatButton = nullptr;
+        if (!g_navigationActive)
+            g_navigationWorker.CancelAndJoin();
     }
 
     LRESULT CALLBACK NavigationButtonSubclassProc(HWND control, UINT message,
@@ -1462,7 +1585,8 @@ namespace
             g_playbackActive = false;
             g_playbackPaused = false;
             UpdatePlaybackTimer(window);
-            g_audioPlayback.Stop();
+            g_playbackSession.Stop();
+            g_videoRenderer.TrimD3D11ViewCache();
             SetWindowTextW(g_playButton, L"再生");
             UpdateTimelineUi(finalSeconds);
             return 0;
@@ -1670,8 +1794,7 @@ namespace
             StopNavigationRepeat(window);
             CancelNavigation(window);
             CancelPlaybackStartup(window);
-            g_playback.Stop();
-            g_audioPlayback.Stop();
+            g_playbackSession.Stop();
         DiscardQueuedPlaybackMessages(window);
             g_cancelSave.store(true);
             if (g_saveThread.joinable()) g_saveThread.join();

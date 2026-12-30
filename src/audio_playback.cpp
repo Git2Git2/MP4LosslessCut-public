@@ -6,10 +6,10 @@
 #include <wrl/client.h>
 
 #include "audio_playback.h"
+#include "video_playback.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
 #include <libavutil/mem.h>
@@ -24,6 +24,7 @@ extern "C" {
 #include <cmath>
 #include <limits>
 #include <exception>
+#include <memory>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -58,24 +59,6 @@ namespace
 
 namespace
 {
-    int InterruptAudioIo(void* opaque) noexcept
-    {
-        const auto* stopping = static_cast<const std::atomic_bool*>(opaque);
-        return stopping && stopping->load() ? 1 : 0;
-    }
-
-    std::string ToUtf8Path(const std::wstring& path)
-    {
-        const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (size <= 1) return {};
-        std::string result(static_cast<size_t>(size), '\0');
-        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, result.data(), size, nullptr, nullptr)) return {};
-        result.pop_back();
-        return result;
-    }
-
     struct ComApartment
     {
         HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -83,20 +66,10 @@ namespace
         bool Ready() const { return SUCCEEDED(result); }
     };
 
-    struct FormatOwner
-    {
-        AVFormatContext* value = nullptr;
-        ~FormatOwner() { if (value) avformat_close_input(&value); }
-    };
     struct CodecOwner
     {
         AVCodecContext* value = nullptr;
         ~CodecOwner() { avcodec_free_context(&value); }
-    };
-    struct PacketOwner
-    {
-        AVPacket* value = av_packet_alloc();
-        ~PacketOwner() { av_packet_free(&value); }
     };
     struct FrameOwner
     {
@@ -178,10 +151,87 @@ namespace
         return true;
     }
 
+
+    class PendingAudioBuffer
+    {
+    public:
+        size_t Size() const noexcept { return size_; }
+        size_t Offset() const noexcept { return offset_; }
+        size_t QueuedBytes() const noexcept { return size_ - offset_; }
+        const uint8_t* Data() const noexcept { return data_.get(); }
+
+        bool PrepareAppend(size_t bytes, uint8_t*& destination)
+        {
+            if (bytes > (std::numeric_limits<size_t>::max)() - size_)
+                return false;
+            const size_t required = size_ + bytes;
+            if (required <= capacity_) {
+                destination = data_.get() + size_;
+                return true;
+            }
+
+            const size_t queued = QueuedBytes();
+            if (bytes > (std::numeric_limits<size_t>::max)() - queued)
+                return false;
+            const size_t needed = queued + bytes;
+            if (needed <= capacity_) {
+                if (queued > 0)
+                    std::memmove(data_.get(), data_.get() + offset_, queued);
+                size_ = queued;
+                offset_ = 0;
+                destination = data_.get() + size_;
+                return true;
+            }
+            size_t newCapacity = capacity_ ? capacity_ : 4096;
+            while (newCapacity < needed) {
+                if (newCapacity > (std::numeric_limits<size_t>::max)() / 2) {
+                    newCapacity = needed;
+                    break;
+                }
+                newCapacity *= 2;
+            }
+
+            auto replacement = std::make_unique_for_overwrite<uint8_t[]>(newCapacity);
+            if (queued > 0)
+                std::memcpy(replacement.get(), data_.get() + offset_, queued);
+            data_ = std::move(replacement);
+            capacity_ = newCapacity;
+            size_ = queued;
+            offset_ = 0;
+            destination = data_.get() + size_;
+            return true;
+        }
+
+        void CommitAppend(size_t bytes) noexcept { size_ += bytes; }
+
+        void Consume(size_t bytes) noexcept
+        {
+            offset_ += bytes;
+            if (offset_ > 65536 || offset_ == size_)
+                Compact();
+        }
+
+    private:
+        void Compact() noexcept
+        {
+            const size_t queued = QueuedBytes();
+            if (queued > 0)
+                std::memmove(data_.get(), data_.get() + offset_, queued);
+            size_ = queued;
+            offset_ = 0;
+        }
+
+        std::unique_ptr<uint8_t[]> data_;
+        size_t capacity_ = 0;
+        size_t size_ = 0;
+        size_t offset_ = 0;
+    };
+
     bool ConvertAndAppend(
         SwrContext* resampler, int outputChannels, AVSampleFormat outputFormat,
-        const uint8_t** input, int inputSamples, std::vector<uint8_t>& pending)
+        const uint8_t** input, int inputSamples, PendingAudioBuffer& pending)
     {
+        if (outputChannels <= 0) return false;
         const int capacity = swr_get_out_samples(resampler, inputSamples);
         if (capacity < 0) return false;
         if (capacity == 0) return true;
@@ -196,43 +246,38 @@ namespace
                 (channels * bytesPerSampleSize))
             return false;
         const size_t maximumBytes = samples * channels * bytesPerSampleSize;
-        const size_t oldSize = pending.size();
-        if (maximumBytes > pending.max_size() - oldSize)
+        uint8_t* appendDestination = nullptr;
+        if (!pending.PrepareAppend(maximumBytes, appendDestination))
             return false;
-
-        pending.resize(oldSize + maximumBytes);
-        uint8_t* outputPlanes[] = { pending.data() + oldSize };
+        uint8_t* outputPlanes[] = { appendDestination };
         const int convertedSamples = swr_convert(
             resampler, outputPlanes, capacity, input, inputSamples);
-        if (convertedSamples < 0) {
-            pending.resize(oldSize);
+        if (convertedSamples < 0)
             return false;
-        }
 
         const int actualBytes = av_samples_get_buffer_size(nullptr, outputChannels,
             convertedSamples, outputFormat, 1);
         if (actualBytes < 0 ||
-            static_cast<size_t>(actualBytes) > maximumBytes) {
-            pending.resize(oldSize);
+            static_cast<size_t>(actualBytes) > maximumBytes)
             return false;
-        }
-        pending.resize(oldSize + static_cast<size_t>(actualBytes));
+        pending.CommitAppend(static_cast<size_t>(actualBytes));
         return true;
     }
 
     bool FlushResampler(
         SwrContext* resampler, int outputChannels, AVSampleFormat outputFormat,
-        std::vector<uint8_t>& pending)
+        PendingAudioBuffer& pending)
     {
         return ConvertAndAppend(resampler, outputChannels, outputFormat,
             nullptr, 0, pending);
     }
 
     bool DecodeAndQueue(
-        AVCodecContext* codec, AVStream* stream, double startSeconds,
+        AVCodecContext* codec, AVRational timeBase, int64_t streamStartTimestamp,
+        double startSeconds,
         SwrContext* resampler, AVFrame* frame,
         int outputChannels, AVSampleFormat outputFormat,
-        std::vector<uint8_t>& pending)
+        PendingAudioBuffer& pending)
     { 
         int inputSamples = frame->nb_samples;
         if (inputSamples <= 0) return true;
@@ -251,10 +296,8 @@ namespace
             const int64_t timestamp = frame->best_effort_timestamp;
             if (timestamp == AV_NOPTS_VALUE)
                 return true;
-            const int64_t streamStart = stream->start_time != AV_NOPTS_VALUE
-                ? stream->start_time : 0;
-            const double frameStart = static_cast<double>(timestamp - streamStart) *
-                av_q2d(stream->time_base);
+            const double frameStart = static_cast<double>(timestamp - streamStartTimestamp) *
+                av_q2d(timeBase);
             const double frameEnd = frameStart +
                 static_cast<double>(inputSamples) / inputRate;
             if (frameEnd <= startSeconds)
@@ -292,22 +335,31 @@ namespace
 
 AudioPlayback::~AudioPlayback() { Stop(); }
 
-bool AudioPlayback::Start(const std::wstring& path, double startSeconds,
-    PlaybackStartGate* startGate, std::wstring& error)
+bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
+    AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds,
+    PlaybackStartGate* startGate, VideoPlayback* videoPlayback, std::wstring& error)
 {
     Stop();
-    if (path.empty()) {
-        error = L"音声再生用のファイルパスが空です。";
+    if (!packets || !parameters) {
+        error = L"音声再生の初期化情報が不足しています。";
         return false;
     }
     stopping_.store(false);
     paused_.store(false);
     clockSeconds_.store(startSeconds);
-    clockActive_.store(false);
     startGate_ = startGate;
+    videoPlayback_ = videoPlayback;
+    if (startGate_)
+        startGate_->SetAudioClockActive(clockActive_, false);
+    else
+        clockActive_.store(false);
+    packets_ = packets;
     try {
-        worker_ = std::thread(&AudioPlayback::Run, this, path, startSeconds);
+        worker_ = std::thread(&AudioPlayback::Run, this, packets, parameters,
+            timeBase, streamStartTimestamp, startSeconds);
     } catch (...) {
+        packets_ = nullptr;
+        videoPlayback_ = nullptr;
         error = L"音声再生スレッドを開始できません。";
         return false;
     }
@@ -316,82 +368,73 @@ bool AudioPlayback::Start(const std::wstring& path, double startSeconds,
 
 void AudioPlayback::TogglePause()
 {
-    paused_.store(!paused_.load());
+    {
+        std::lock_guard<std::mutex> lock(pauseMutex_);
+        paused_.store(!paused_.load());
+    }
+    pauseCondition_.notify_all();
+}
+
+void AudioPlayback::RequestStop()
+{
+    {
+        std::lock_guard<std::mutex> lock(pauseMutex_);
+        if (startGate_)
+            startGate_->RequestStop(stopping_);
+        else
+            stopping_.store(true);
+    }
+    pauseCondition_.notify_all();
+}
+
+void AudioPlayback::Join()
+{
+    if (worker_.joinable()) worker_.join();
+    startGate_ = nullptr;
+    videoPlayback_ = nullptr;
+    packets_ = nullptr;
 }
 
 void AudioPlayback::Stop()
 {
-    stopping_.store(true);
-    if (worker_.joinable()) worker_.join();
-    startGate_ = nullptr;
+    if (packets_) packets_->Close(true);
+    RequestStop();
+    Join();
 }
 
-void AudioPlayback::Run(std::wstring path, double startSeconds)
+void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
+    AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds)
 {
     struct StartupStatus
     {
         PlaybackStartGate* gate = nullptr;
-        bool ready = false;
+        PacketQueue* packets = nullptr;
         ~StartupStatus()
         {
-            if (gate) {
-                gate->audioAvailable.store(false);
-                if (!ready) gate->audioReady.store(true);
-            }
+            if (gate)
+                gate->SetAudioStartup(false, true);
+            if (packets)
+                packets->Close(true);
         }
         void MarkReady(bool hasAudio)
         {
-            if (gate) {
-                gate->audioAvailable.store(hasAudio);
-                gate->audioReady.store(true);
-            }
-            ready = true;
+            if (gate)
+                gate->SetAudioStartup(hasAudio, true);
         }
-    } startup{ startGate_ };
+    } startup{ startGate_, packets };
 
     try {
     ComApartment apartment;
     if (!apartment.Ready()) { AudioDiagnostic(L"COM initialization failed"); return; }
 
-    const std::string utf8 = ToUtf8Path(path);
-    if (utf8.empty()) { AudioDiagnostic(L"path conversion failed"); return; }
-
-    FormatOwner format;
-    format.value = avformat_alloc_context();
-    if (!format.value) {
-        AudioDiagnostic(L"could not allocate input context");
-        return;
-    }
-    format.value->interrupt_callback.callback = InterruptAudioIo;
-    format.value->interrupt_callback.opaque = &stopping_;
-    if (avformat_open_input(&format.value, utf8.c_str(), nullptr, nullptr) < 0) {
-        AudioDiagnostic(L"could not open input"); return;
-    }
-    if (avformat_find_stream_info(format.value, nullptr) < 0) { AudioDiagnostic(L"stream info failed"); return; }
-
-    const int audioIndex = av_find_best_stream(format.value, AVMEDIA_TYPE_AUDIO,
-        -1, -1, nullptr, 0);
-    if (audioIndex < 0) return;
-    AVStream* stream = format.value->streams[audioIndex];
-    if (startSeconds > 0.0) {
-        const int64_t target = static_cast<int64_t>(startSeconds * AV_TIME_BASE);
-        if (av_seek_frame(format.value, -1, target, AVSEEK_FLAG_BACKWARD) < 0) {
-            AudioDiagnostic(L"seek to requested position failed"); return;
-        }
-    }
-    for (unsigned int i = 0; i < format.value->nb_streams; ++i) {
-        if (format.value->streams[i] && static_cast<int>(i) != audioIndex)
-            format.value->streams[i]->discard = AVDISCARD_ALL;
-    }
-    const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
+    const AVCodec* decoder = avcodec_find_decoder(parameters->codec_id);
     if (!decoder) return;
 
     CodecOwner codec;
     codec.value = avcodec_alloc_context3(decoder);
-    PacketOwner packet;
     FrameOwner frame;
-    if (!codec.value || !packet.value || !frame.value) return;
-    if (avcodec_parameters_to_context(codec.value, stream->codecpar) < 0 ||
+    if (!codec.value || !frame.value) return;
+    if (avcodec_parameters_to_context(codec.value, parameters) < 0 ||
         avcodec_open2(codec.value, decoder, nullptr) < 0) return;
     if (startSeconds > 0.0) avcodec_flush_buffers(codec.value);
 
@@ -447,8 +490,8 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
     av_channel_layout_uninit(&inputLayout);
 
     startup.MarkReady(true);
-    while (startGate_ && !stopping_.load() && !startGate_->released.load())
-        Sleep(2);
+    if (startGate_)
+        startGate_->WaitUntilReleased(stopping_);
     if (stopping_.load()) {
         return;
     }
@@ -456,21 +499,14 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
     const size_t bytesPerFrame = mixFormat.value->nBlockAlign;
     const size_t maxQueuedBytes = static_cast<size_t>(mixFormat.value->nSamplesPerSec) *
         bytesPerFrame / 2; // Bound queued audio to approximately 500 ms.
-    std::vector<uint8_t> pending;
-    size_t pendingOffset = 0;
+    PendingAudioBuffer pending;
     bool inputEnded = false;
     bool decoderFlushed = false;
     bool clientStarted = false;
     bool clientPaused = false;
     uint64_t submittedFrames = 0;
 
-    auto queuedBytes = [&]() -> size_t { return pending.size() - pendingOffset; };
-    auto compactQueue = [&]() {
-        if (pendingOffset > 0 && (pendingOffset > 65536 || pendingOffset == pending.size())) {
-            pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(pendingOffset));
-            pendingOffset = 0;
-        }
-    };
+    auto queuedBytes = [&]() -> size_t { return pending.QueuedBytes(); };
 
     while (!stopping_.load()) {
         if (paused_.load()) {
@@ -478,7 +514,10 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                 audioClient->Stop();
                 clientPaused = true;
             }
-            WaitForSingleObject(audioEvent.value, 20);
+            std::unique_lock<std::mutex> lock(pauseMutex_);
+            pauseCondition_.wait(lock, [&] {
+                return stopping_.load() || !paused_.load();
+            });
             continue;
         }
         if (clientPaused) {
@@ -498,8 +537,8 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                     return true;
                 }
                 if (receiveResult < 0 ||
-                    !DecodeAndQueue(codec.value, stream, startSeconds,
-                        resampler.value, frame.value, mixFormat.value->nChannels,
+                    !DecodeAndQueue(codec.value, timeBase, streamStartTimestamp,
+                        startSeconds, resampler.value, frame.value, mixFormat.value->nChannels,
                         outputFormat, pending))
                     return false;
                 av_frame_unref(frame.value);
@@ -507,24 +546,17 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
             return true;
         };
 
+        PacketQueue::Item packet;
         while (!inputEnded && !stopping_.load() && !paused_.load() &&
             queuedBytes() < maxQueuedBytes) {
-            const int readResult = av_read_frame(format.value, packet.value);
-            if (readResult < 0) {
+            if (!packets || !packets->Pop(packet, stopping_)) {
                 inputEnded = true;
-                if (readResult != AVERROR_EOF)
-                    AudioDiagnostic(L"input read failed before end of file");
                 break;
-            }
-
-            if (packet.value->stream_index != audioIndex) {
-                av_packet_unref(packet.value);
-                continue;
             }
 
             bool packetAccepted = false;
             while (!stopping_.load() && !packetAccepted) {
-                const int sendResult = avcodec_send_packet(codec.value, packet.value);
+                const int sendResult = avcodec_send_packet(codec.value, &packet.packet);
                 if (sendResult == AVERROR(EAGAIN)) {
                     bool reachedEof = false;
                     if (!drainDecoder(reachedEof) || reachedEof) {
@@ -541,7 +573,6 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                 }
 
                 packetAccepted = true;
-                av_packet_unref(packet.value);
                 bool reachedEof = false;
                 if (!drainDecoder(reachedEof)) {
                     AudioDiagnostic(L"audio frame decoding failed");
@@ -550,8 +581,6 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                     inputEnded = true;
                 }
             }
-            if (!packetAccepted)
-                av_packet_unref(packet.value);
         }
 
         if (inputEnded && !decoderFlushed && !stopping_.load()) {
@@ -599,7 +628,10 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
              (inputEnded && queuedBytes() > 0))) {
             if (FAILED(audioClient->Start())) break;
             clientStarted = true;
-            clockActive_.store(true);
+            if (startGate_)
+                startGate_->SetAudioClockActive(clockActive_, true);
+            else
+                clockActive_.store(true);
         }
 
         if (clientStarted) {
@@ -616,11 +648,10 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                 BYTE* destination = nullptr;
                 if (FAILED(renderClient->GetBuffer(framesToWrite, &destination))) break;
                 const size_t bytesToWrite = static_cast<size_t>(framesToWrite) * bytesPerFrame;
-                std::memcpy(destination, pending.data() + pendingOffset, bytesToWrite);
+                std::memcpy(destination, pending.Data() + pending.Offset(), bytesToWrite);
                 if (FAILED(renderClient->ReleaseBuffer(framesToWrite, 0))) break;
-                pendingOffset += bytesToWrite;
+                pending.Consume(bytesToWrite);
                 submittedFrames += framesToWrite;
-                compactQueue();
             }
 
             UINT32 currentPadding = 0;
@@ -628,6 +659,8 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
                 const uint64_t playedFrames = submittedFrames > currentPadding
                     ? submittedFrames - currentPadding : 0;
                 clockSeconds_.store(startSeconds + static_cast<double>(playedFrames) / mixFormat.value->nSamplesPerSec);
+                if (videoPlayback_)
+                    videoPlayback_->NotifyAudioClockChanged();
             }
             if (inputEnded && decoderFlushed && queuedBytes() == 0 && currentPadding == 0)
                 break;
@@ -636,13 +669,28 @@ void AudioPlayback::Run(std::wstring path, double startSeconds)
         }
     }
 
-    clockActive_.store(false);
+    if (startGate_)
+        startGate_->SetAudioClockActive(clockActive_, false);
+    else
+        clockActive_.store(false);
+    if (videoPlayback_)
+        videoPlayback_->NotifyAudioClockChanged();
     if (clientStarted) audioClient->Stop();
     } catch (const std::exception&) {
-        clockActive_.store(false);
+        if (startGate_)
+            startGate_->SetAudioClockActive(clockActive_, false);
+        else
+            clockActive_.store(false);
+        if (videoPlayback_)
+            videoPlayback_->NotifyAudioClockChanged();
         AudioDiagnostic(L"worker caught a standard C++ exception");
     } catch (...) {
-        clockActive_.store(false);
+        if (startGate_)
+            startGate_->SetAudioClockActive(clockActive_, false);
+        else
+            clockActive_.store(false);
+        if (videoPlayback_)
+            videoPlayback_->NotifyAudioClockChanged();
         AudioDiagnostic(L"worker caught an unknown exception");
     }
 }

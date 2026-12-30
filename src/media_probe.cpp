@@ -134,6 +134,9 @@ namespace
             return false;
         }
         codec.context->pkt_timebase = stream->time_base;
+        // This decoder is used only to obtain the first display frame.
+        // Avoid FFmpeg's automatic worker-thread allocation for this short task.
+        codec.context->thread_count = 1;
         result = avcodec_open2(codec.context, decoder, nullptr);
         if (result < 0)
         {

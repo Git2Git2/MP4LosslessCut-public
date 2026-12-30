@@ -37,6 +37,9 @@ struct VideoFrameView
     int height = 0;
     bool fullRange = false;
     bool bt709 = false;
+    bool d3d11 = false;
+    void* d3d11Texture = nullptr;
+    std::uint32_t d3d11ArraySlice = 0;
     bool timestampValid = false;
     std::int64_t pts = 0;
     int timeBaseNum = 0;

@@ -4,6 +4,13 @@ on:
   push:
     branches:
       - main
+      - d3d11va-native-playback
+      - shared-demux-implementation
+      - shared-preview-navigation
+  pull_request:
+    branches:
+      - main
+      - d3d11va-native-playback
   workflow_dispatch:
 
 concurrency:
@@ -45,7 +52,7 @@ jobs:
           string(APPEND OPTIONS " --disable-encoders --disable-decoders --enable-decoder=h264 --enable-decoder=hevc --enable-decoder=aac --enable-decoder=ac3 --enable-decoder=eac3")
           string(APPEND OPTIONS " --disable-hwaccels --enable-hwaccel=h264_d3d11va2 --enable-hwaccel=hevc_d3d11va2 --disable-d3d12va --disable-dxva2")
           string(APPEND OPTIONS " --disable-parsers --enable-parser=h264 --enable-parser=hevc --enable-parser=ac3")
-          string(APPEND OPTIONS " --disable-bsfs --enable-bsf=h264_mp4toannexb --enable-bsf=hevc_mp4toannexb --enable-bsf=aac_adtstoasc --enable-bsf=vp9_superframe")
+          string(APPEND OPTIONS " --disable-bsfs --enable-bsf=h264_mp4toannexb --enable-bsf=hevc_mp4toannexb --enable-bsf=aac_adtstoasc")
           string(APPEND OPTIONS " --disable-demuxers --enable-demuxer=mov --disable-muxers --enable-muxer=mp4")
           string(APPEND OPTIONS " --disable-protocols --enable-protocol=file")
           '@
@@ -72,7 +79,6 @@ jobs:
             '--enable-bsf=h264_mp4toannexb',
             '--enable-bsf=hevc_mp4toannexb',
             '--enable-bsf=aac_adtstoasc',
-            '--enable-bsf=vp9_superframe',
             '--disable-demuxers',
             '--enable-demuxer=mov',
             '--disable-muxers',
@@ -170,7 +176,7 @@ jobs:
           FFmpegDecoders=h264,hevc,aac,ac3,eac3
           FFmpegHardwareAcceleration=h264_d3d11va2,hevc_d3d11va2
           FFmpegParsers=h264,hevc,ac3
-          FFmpegBitstreamFilters=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,vp9_superframe
+          FFmpegBitstreamFilters=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc
           FFmpegDemuxers=mov
           FFmpegMuxers=mp4
           FFmpegProtocols=file

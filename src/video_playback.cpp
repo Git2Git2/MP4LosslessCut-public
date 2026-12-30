@@ -3,11 +3,15 @@
 #include <windows.h>
 
 #include "video_playback.h"
+#include "video_renderer.h"
+#include "d3d11_device.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
 #include <libavutil/error.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_d3d11va.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/mathematics.h>
 }
 
@@ -18,22 +22,31 @@ extern "C" {
 
 namespace
 {
-    int InterruptVideoIo(void* opaque) noexcept
+    bool HasD3D11DecoderConfig(const AVCodec* decoder)
     {
-        const auto* stopping = static_cast<const std::atomic_bool*>(opaque);
-        return stopping && stopping->load() ? 1 : 0;
+        if (!decoder) return false;
+        for (int index = 0;; ++index) {
+            const AVCodecHWConfig* config = avcodec_get_hw_config(decoder, index);
+            if (!config) break;
+            if (config->pix_fmt == AV_PIX_FMT_D3D11 &&
+                config->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
+                (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
+                return true;
+        }
+        return false;
     }
 
-    std::string ToUtf8Path(const std::wstring& path)
+    AVPixelFormat SelectD3D11Format(AVCodecContext*, const AVPixelFormat* formats)
     {
-        const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (size <= 1) return {};
-        std::string result(static_cast<size_t>(size), '\0');
-        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            path.c_str(), -1, result.data(), size, nullptr, nullptr)) return {};
-        result.pop_back();
-        return result;
+        if (!formats) return AV_PIX_FMT_NONE;
+        for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format)
+            if (*format == AV_PIX_FMT_D3D11) return *format;
+        for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format) {
+            const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(*format);
+            if (descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL))
+                return *format;
+        }
+        return AV_PIX_FMT_NONE;
     }
 
     std::wstring ErrorText(int code)
@@ -49,17 +62,19 @@ namespace
 
 VideoPlayback::~VideoPlayback() { Stop(); }
 
-bool VideoPlayback::Start(const std::wstring& path, HWND notifyWindow, UINT frameMessage,
+bool VideoPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
+    AVRational timeBase, std::int64_t streamStartTimestamp,
+    HWND notifyWindow, UINT frameMessage,
     const std::atomic<double>* audioClock,
     const std::atomic_bool* audioClockActive, double startSeconds,
-    PlaybackStartGate* startGate, std::wstring& error)
+    PlaybackStartGate* startGate, VideoRenderer* renderer, std::wstring& error)
 {
     Stop();
-    std::string utf8 = ToUtf8Path(path);
-    if (utf8.empty()) {
-        error = L"動画ファイルのパスを変換できません。";
+    if (!packets || !parameters) {
+        error = L"映像再生の初期化情報が不足しています。";
         return false;
     }
+    packets_ = packets;
     notifyWindow_ = notifyWindow;
     frameMessage_ = frameMessage;
     audioClock_ = audioClock;
@@ -72,15 +87,26 @@ bool VideoPlayback::Start(const std::wstring& path, HWND notifyWindow, UINT fram
         std::lock_guard<std::mutex> lock(mutex_);
         paused_ = false;
         waitingForFrame_ = false;
+        framePresentationFailed_ = false;
     }
     try {
-        worker_ = std::thread(&VideoPlayback::Run, this, std::move(utf8), startSeconds);
+        worker_ = std::thread(&VideoPlayback::Run, this, packets, parameters,
+            timeBase, streamStartTimestamp, startSeconds, renderer);
     } catch (...) {
-        stopping_.store(true);
+        packets_ = nullptr;
         error = L"映像再生スレッドを開始できません。";
         return false;
     }
     return true;
+}
+
+void VideoPlayback::NotifyAudioClockChanged()
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++audioClockGeneration_;
+    }
+    condition_.notify_one();
 }
 
 void VideoPlayback::TogglePause()
@@ -92,22 +118,41 @@ void VideoPlayback::TogglePause()
     condition_.notify_all();
 }
 
-void VideoPlayback::Stop()
+void VideoPlayback::RequestStop()
 {
-    stopping_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (startGate_)
+            startGate_->RequestStop(stopping_);
+        else
+            stopping_.store(true);
+    }
     condition_.notify_all();
+}
+
+void VideoPlayback::Join()
+{
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lock(mutex_);
     waitingForFrame_ = false;
     audioClock_ = nullptr;
     audioClockActive_ = nullptr;
     startGate_ = nullptr;
+    packets_ = nullptr;
 }
 
-void VideoPlayback::FramePresented()
+void VideoPlayback::Stop()
+{
+    if (packets_) packets_->Close(true);
+    RequestStop();
+    Join();
+}
+
+void VideoPlayback::FramePresented(bool success)
 {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        framePresentationFailed_ = !success;
         waitingForFrame_ = false;
     }
     condition_.notify_all();
@@ -119,7 +164,9 @@ const VideoFrameView* VideoPlayback::PendingFrameView()
     return waitingForFrame_ ? &currentFrameView_ : nullptr;
 }
 
-void VideoPlayback::Run(std::string utf8Path, double startSeconds)
+void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
+    AVRational timeBase, std::int64_t streamStartTimestamp,
+    double startSeconds, VideoRenderer* renderer)
 {
     struct StartupStatus
     {
@@ -128,61 +175,68 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
         ~StartupStatus()
         {
             if (gate && !ready) {
-                gate->videoFailed.store(true);
-                gate->videoReady.store(true);
+                gate->SetVideoStartup(true, true);
             }
         }
         void MarkReady()
         {
-            if (gate) gate->videoReady.store(true);
+            if (gate) gate->SetVideoStartup(true, false);
             ready = true;
         }
     } startup{ startGate_ };
 
-    AVFormatContext* format = avformat_alloc_context();
-    if (!format) return;
-    format->interrupt_callback.callback = InterruptVideoIo;
-    format->interrupt_callback.opaque = &stopping_;
-    int result = avformat_open_input(&format, utf8Path.c_str(), nullptr, nullptr);
-    if (result < 0) { avformat_free_context(format); return; }
-    if (avformat_find_stream_info(format, nullptr) < 0) {
-        avformat_close_input(&format); return;
+    int result = 0;
+    const AVCodec* decoder = avcodec_find_decoder(parameters->codec_id);
+    AVCodecContext* codec = nullptr;
+    PacketQueue::Item packet;
+    AVFrame* frame = av_frame_alloc();
+    AVFrame* displayFrame = av_frame_alloc();
+    AVBufferRef* sharedD3D11Device = nullptr;
+    bool codecOpened = false;
+    if (decoder && renderer &&
+        (parameters->codec_id == AV_CODEC_ID_H264 ||
+            parameters->codec_id == AV_CODEC_ID_HEVC) &&
+        HasD3D11DecoderConfig(decoder))
+        sharedD3D11Device = CreateSharedD3D11Device(renderer);
+
+    if (decoder && sharedD3D11Device) {
+        codec = avcodec_alloc_context3(decoder);
+        if (codec && avcodec_parameters_to_context(codec, parameters) >= 0) {
+            codec->pkt_timebase = timeBase;
+            codec->get_format = SelectD3D11Format;
+            codec->hw_device_ctx = av_buffer_ref(sharedD3D11Device);
+            if (codec->hw_device_ctx && avcodec_open2(codec, decoder, nullptr) >= 0)
+                codecOpened = true;
+        }
+        if (!codecOpened) avcodec_free_context(&codec);
     }
-    if (startSeconds > 0.0) {
-        const int64_t seekTarget = static_cast<int64_t>(startSeconds * AV_TIME_BASE);
-        if (av_seek_frame(format, -1, seekTarget, AVSEEK_FLAG_BACKWARD) < 0) {
-            avformat_close_input(&format); return;
+
+    // Fall back to software decoding if D3D11VA device or decoder setup fails.
+    if (!codecOpened && decoder) {
+        codec = avcodec_alloc_context3(decoder);
+        if (codec && avcodec_parameters_to_context(codec, parameters) >= 0) {
+            codec->pkt_timebase = timeBase;
+            if (avcodec_open2(codec, decoder, nullptr) >= 0)
+                codecOpened = true;
         }
     }
-
-    const int streamIndex = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-    if (streamIndex < 0) { avformat_close_input(&format); return; }
-    AVStream* stream = format->streams[streamIndex];
-    for (unsigned int i = 0; i < format->nb_streams; ++i) {
-        if (format->streams[i] && static_cast<int>(i) != streamIndex)
-            format->streams[i]->discard = AVDISCARD_ALL;
+    av_buffer_unref(&sharedD3D11Device);
+    if (!codecOpened || !codec || !frame || !displayFrame) {
+        av_frame_free(&displayFrame);
+        av_frame_free(&frame);
+        avcodec_free_context(&codec);
+        return;
     }
-    const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
-    AVCodecContext* codec = decoder ? avcodec_alloc_context3(decoder) : nullptr;
-    AVPacket* packet = av_packet_alloc();
-    AVFrame* frame = av_frame_alloc();
-    if (!codec || !packet || !frame ||
-        avcodec_parameters_to_context(codec, stream->codecpar) < 0 ||
-        avcodec_open2(codec, decoder, nullptr) < 0) {
-        av_frame_free(&frame); av_packet_free(&packet); avcodec_free_context(&codec);
-        avformat_close_input(&format); return;
-    }
-    codec->pkt_timebase = stream->time_base;
     if (startSeconds > 0.0) avcodec_flush_buffers(codec);
-
-    const int64_t streamStartTimestamp = stream->start_time != AV_NOPTS_VALUE
-        ? stream->start_time : 0;
     double fallbackElapsed = 0.0;
     auto fallbackStart = std::chrono::steady_clock::now();
     bool fallbackStarted = false;
-    const double fallbackFrameSeconds =
-        stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0
-        ? av_q2d(av_inv_q(stream->avg_frame_rate)) : 1.0 / 30.0;
+    bool audioClockWasActive = false;
+    double lastAudioElapsed = 0.0;
+    const double fallbackFrameSeconds = 1.0 / 30.0;
+    // This becomes stable only after startup has settled and audio is known
+    // to be unavailable, or after an active audio clock has stopped.
+    bool stableFallbackClock = !audioClock_ || !audioClockActive_;
 
     auto deliver = [&](AVFrame* decoded) -> bool {
         const int64_t pts = decoded->best_effort_timestamp;
@@ -190,7 +244,7 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
         double displayedSeconds = startSeconds;
         if (pts != AV_NOPTS_VALUE) {
             displayedSeconds = static_cast<double>(
-                pts - streamStartTimestamp) * av_q2d(stream->time_base);
+                pts - streamStartTimestamp) * av_q2d(timeBase);
             // Seeking starts at a preceding random-access point. Do not display
             // preroll frames before the requested timeline position.
             if (displayedSeconds + 0.000001 < startSeconds)
@@ -202,27 +256,52 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
             displayedSeconds = startSeconds + targetSeconds;
         }
 
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (framePresentationFailed_)
+                return false;
+            if (waitingForFrame_)
+                return true;
+        }
+        av_frame_unref(displayFrame);
+        // Transfer the decoded frame's references instead of duplicating them.
+        // The decoder frame is empty afterward and is safe to unref in drainDecoder.
+        av_frame_move_ref(displayFrame, decoded);
+        decoded = displayFrame;
+
         const auto format = static_cast<AVPixelFormat>(decoded->format);
         const int width = decoded->width;
         const int height = decoded->height;
         const int chromaWidth = width > 0 ? width / 2 + width % 2 : 0;
-        if ((format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) ||
-            !IsSupportedFrameSize(width, height) ||
+        const bool d3d11Frame = format == AV_PIX_FMT_D3D11;
+        if (!IsSupportedFrameSize(width, height))
+            return false;
+        if (d3d11Frame) {
+            if (!decoded->data[0] || !decoded->hw_frames_ctx ||
+                (width & 1) || (height & 1))
+                return false;
+        } else if ((format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) ||
             !decoded->data[0] || !decoded->data[1] || !decoded->data[2] ||
             decoded->linesize[0] < width || decoded->linesize[1] < chromaWidth ||
-            decoded->linesize[2] < chromaWidth)
+            decoded->linesize[2] < chromaWidth) {
             return false;
+        }
 
-        // This view points into the current AVFrame. The worker does not unref
-        // that frame until the UI acknowledges presentation below.
+        // The view references the current AVFrame until the UI acknowledges
+        // that its CPU copy or GPU draw commands have been submitted.
         VideoFrameView& output = currentFrameView_;
         output.width = width;
         output.height = height;
-        output.timestampValid = pts != AV_NOPTS_VALUE && stream->time_base.num > 0 && stream->time_base.den > 0;
+        output.d3d11 = d3d11Frame;
+        output.d3d11Texture = d3d11Frame ? decoded->data[0] : nullptr;
+        output.d3d11ArraySlice = d3d11Frame
+            ? static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(decoded->data[1]))
+            : 0;
+        output.timestampValid = pts != AV_NOPTS_VALUE && timeBase.num > 0 && timeBase.den > 0;
         if (output.timestampValid) {
             output.pts = pts;
-            output.timeBaseNum = stream->time_base.num;
-            output.timeBaseDen = stream->time_base.den;
+            output.timeBaseNum = timeBase.num;
+            output.timeBaseDen = timeBase.den;
             output.seconds = displayedSeconds;
         }
         output.fullRange = format == AV_PIX_FMT_YUVJ420P ||
@@ -230,18 +309,23 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
         output.bt709 = decoded->colorspace == AVCOL_SPC_BT709 ||
             (decoded->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
         for (int plane = 0; plane < 3; ++plane) {
-            if (decoded->linesize[plane] <= 0)
-                return false;
-            output.planes[plane] = decoded->data[plane];
-            output.strides[plane] = decoded->linesize[plane];
+            if (d3d11Frame) {
+                output.planes[plane] = nullptr;
+                output.strides[plane] = 0;
+            } else {
+                if (decoded->linesize[plane] <= 0)
+                    return false;
+                output.planes[plane] = decoded->data[plane];
+                output.strides[plane] = decoded->linesize[plane];
+            }
         }
 
         // The first displayable frame is ready without an intermediate CPU copy.
         // Keep the existing startup gate semantics, including slow seeks.
         if (!startup.ready) {
             startup.MarkReady();
-            while (startGate_ && !stopping_.load() && !startGate_->released.load())
-                Sleep(2);
+            if (startGate_)
+                startGate_->WaitUntilReleased(stopping_);
             if (stopping_.load()) return false;
         }
 
@@ -250,12 +334,27 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
             // Hold the first video frame until the prepared audio clock actually
             // starts. This keeps the video timeline from running ahead while
             // the audio worker fills its initial output buffer.
-            while (!stopping_.load() && startGate_->audioAvailable.load() &&
-                !audioClockActive_->load())
-                Sleep(1);
+            startGate_->WaitForAudioClock(stopping_, *audioClockActive_);
         }
         if (!fallbackStarted) {
-            fallbackStart = std::chrono::steady_clock::now();
+            // The startup gate is released only after audio initialization has
+            // completed. If a clock started and stopped before the first timing
+            // sample, preserve its final position before switching to fallback.
+            const bool clockStarted = startGate_ && audioClock_ &&
+                startGate_->audioClockEverStarted.load();
+            const bool clockActive = audioClockActive_ && audioClockActive_->load();
+            if (clockStarted && !clockActive) {
+                lastAudioElapsed = (std::max)(0.0,
+                    audioClock_->load() - audioClockOrigin_);
+                fallbackStart = std::chrono::steady_clock::now() -
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(lastAudioElapsed));
+                stableFallbackClock = true;
+            } else {
+                if (startGate_ && !startGate_->audioAvailable.load())
+                    stableFallbackClock = true;
+                fallbackStart = std::chrono::steady_clock::now();
+            }
             fallbackStarted = true;
         }
 
@@ -267,22 +366,68 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
                 if (stopping_.load()) break;
             }
 
+            std::uint64_t observedAudioClockGeneration = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                observedAudioClockGeneration = audioClockGeneration_;
+            }
             const bool useAudioClock = audioClock_ && audioClockActive_ &&
                 audioClockActive_->load();
+            if (useAudioClock) {
+                lastAudioElapsed = (std::max)(0.0, audioClock_->load() - audioClockOrigin_);
+                audioClockWasActive = true;
+            } else {
+                if (audioClockWasActive) {
+                    fallbackStart = std::chrono::steady_clock::now() -
+                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double>(lastAudioElapsed));
+                    audioClockWasActive = false;
+                    stableFallbackClock = true;
+                } else if (startGate_ && audioClock_ &&
+                    startGate_->audioClockEverStarted.load() && !stableFallbackClock) {
+                    // The clock may start and stop before this thread samples
+                    // its active state. Preserve its final position once, then
+                    // continue from a stable fallback clock without polling.
+                    lastAudioElapsed = (std::max)(0.0,
+                        audioClock_->load() - audioClockOrigin_);
+                    fallbackStart = std::chrono::steady_clock::now() -
+                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double>(lastAudioElapsed));
+                    stableFallbackClock = true;
+                }
+                // Covers audio startup failure when no clock ever started.
+                if (startGate_ && !startGate_->audioAvailable.load())
+                    stableFallbackClock = true;
+            }
             const bool timeReached = useAudioClock
-                ? (audioClock_->load() - audioClockOrigin_) + 0.002 >= targetSeconds
+                ? lastAudioElapsed + 0.002 >= targetSeconds
                 : std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - fallbackStart).count() >= targetSeconds;
             if (timeReached) break;
 
             std::unique_lock<std::mutex> lock(mutex_);
-            condition_.wait_for(lock, std::chrono::milliseconds(5),
-                [&] { return stopping_.load() || paused_; });
+            const auto interrupted = [&] {
+                return stopping_.load() || paused_ ||
+                    audioClockGeneration_ != observedAudioClockGeneration;
+            };
+            if (useAudioClock) {
+                condition_.wait(lock, interrupted);
+            } else if (stableFallbackClock) {
+                const auto deadline = fallbackStart +
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(targetSeconds));
+                condition_.wait_until(lock, deadline, interrupted);
+            } else {
+                // Keep short polling while an audio clock may start or may
+                // have ended, so clock-source transitions remain responsive.
+                condition_.wait_for(lock, std::chrono::milliseconds(5), interrupted);
+            }
         }
         if (stopping_.load()) return false;
         positionSeconds_.store(displayedSeconds);
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            framePresentationFailed_ = false;
             waitingForFrame_ = true;
         }
 
@@ -292,8 +437,6 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
             return false;
         }
 
-        std::unique_lock<std::mutex> lock(mutex_);
-        condition_.wait(lock, [&] { return stopping_.load() || !waitingForFrame_; });
         return !stopping_.load();
     };
 
@@ -315,39 +458,34 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
 
     bool keepGoing = true;
     while (keepGoing && !stopping_.load()) {
-        result = av_read_frame(format, packet);
-        if (result < 0)
+        if (!packets || !packets->Pop(packet, stopping_))
             break;
 
-        if (packet->stream_index == streamIndex) {
-            bool packetAccepted = false;
-            while (!stopping_.load() && !packetAccepted) {
-                result = avcodec_send_packet(codec, packet);
-                if (result == AVERROR(EAGAIN)) {
-                    bool reachedEof = false;
-                    if (!drainDecoder(reachedEof) || reachedEof) {
-                        keepGoing = false;
-                        break;
-                    }
-                    continue;
-                }
-                if (result < 0) {
+        bool packetAccepted = false;
+        while (!stopping_.load() && !packetAccepted) {
+            result = avcodec_send_packet(codec, &packet.packet);
+            if (result == AVERROR(EAGAIN)) {
+                bool reachedEof = false;
+                if (!drainDecoder(reachedEof) || reachedEof) {
                     keepGoing = false;
                     break;
                 }
-
-                packetAccepted = true;
-                bool reachedEof = false;
-                if (!drainDecoder(reachedEof) || reachedEof)
-                    keepGoing = false;
+                continue;
             }
+            if (result < 0) {
+                keepGoing = false;
+                break;
+            }
+            packetAccepted = true;
+            bool reachedEof = false;
+            if (!drainDecoder(reachedEof) || reachedEof)
+                keepGoing = false;
         }
-        av_packet_unref(packet);
     }
 
     // Flush only after all input packets have been submitted. If the decoder
     // asks for output to be drained first, retry the null flush packet.
-    if (!stopping_.load()) {
+    if (keepGoing && !stopping_.load()) {
         bool flushAccepted = false;
         while (!stopping_.load() && !flushAccepted) {
             const int flushResult = avcodec_send_packet(codec, nullptr);
@@ -375,10 +513,13 @@ void VideoPlayback::Run(std::string utf8Path, double startSeconds)
         }
     }
 
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        condition_.wait(lock, [&] { return stopping_.load() || !waitingForFrame_; });
+    }
+    av_frame_free(&displayFrame);
     av_frame_free(&frame);
-    av_packet_free(&packet);
     avcodec_free_context(&codec);
-    avformat_close_input(&format);
     if (!stopping_.load())
         PostMessageW(notifyWindow_, frameMessage_ + 1, 0, 0);
 }
