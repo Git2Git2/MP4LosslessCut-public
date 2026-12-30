@@ -337,7 +337,7 @@ AudioPlayback::~AudioPlayback() { Stop(); }
 
 bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
     AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds,
-    PlaybackStartGate* startGate, VideoPlayback* videoPlayback, std::wstring& error)
+    PlaybackStartGate& startGate, VideoPlayback* videoPlayback, std::wstring& error)
 {
     Stop();
     if (!packets || !parameters) {
@@ -347,12 +347,9 @@ bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
     stopping_.store(false);
     paused_.store(false);
     clockSeconds_.store(startSeconds);
-    startGate_ = startGate;
+    startGate_ = &startGate;
     videoPlayback_ = videoPlayback;
-    if (startGate_)
-        startGate_->SetAudioClockActive(clockActive_, false);
-    else
-        clockActive_.store(false);
+    startGate_->SetAudioClockActive(clockActive_, false);
     packets_ = packets;
     try {
         worker_ = std::thread(&AudioPlayback::Run, this, packets, parameters,
@@ -628,10 +625,7 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
              (inputEnded && queuedBytes() > 0))) {
             if (FAILED(audioClient->Start())) break;
             clientStarted = true;
-            if (startGate_)
-                startGate_->SetAudioClockActive(clockActive_, true);
-            else
-                clockActive_.store(true);
+            startGate_->SetAudioClockActive(clockActive_, true);
         }
 
         if (clientStarted) {
@@ -669,18 +663,12 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         }
     }
 
-    if (startGate_)
-        startGate_->SetAudioClockActive(clockActive_, false);
-    else
-        clockActive_.store(false);
+    startGate_->SetAudioClockActive(clockActive_, false);
     if (videoPlayback_)
         videoPlayback_->NotifyAudioClockChanged();
     if (clientStarted) audioClient->Stop();
     } catch (const std::exception&) {
-        if (startGate_)
-            startGate_->SetAudioClockActive(clockActive_, false);
-        else
-            clockActive_.store(false);
+        startGate_->SetAudioClockActive(clockActive_, false);
         if (videoPlayback_)
             videoPlayback_->NotifyAudioClockChanged();
         AudioDiagnostic(L"worker caught a standard C++ exception");
