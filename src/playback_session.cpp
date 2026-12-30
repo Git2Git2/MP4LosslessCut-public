@@ -74,6 +74,7 @@ bool PlaybackSession::Start(const std::wstring& path, HWND notifyWindow,
         return false;
     }
 
+    audioQueueEventReady_ = audioPackets_.EnableDataReadyEvent();
     audioPackets_.Reset();
     videoPackets_.Reset();
     stopping_.store(false);
@@ -185,7 +186,7 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
         if (!packet.value)
             return;
 
-        bool audioEnabled = audioStream != nullptr;
+        bool audioEnabled = audioStream != nullptr && audioQueueEventReady_;
         {
             std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
             if (stopping_.load())
