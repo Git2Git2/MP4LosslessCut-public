@@ -32,7 +32,7 @@ public:
         HWND notifyWindow, UINT frameMessage,
         const std::atomic<double>* audioClock,
         const std::atomic_bool* audioClockActive, double startSeconds,
-        PlaybackStartGate* startGate, VideoRenderer* renderer, std::wstring& error);
+        PlaybackStartGate& startGate, VideoRenderer* renderer, std::wstring& error);
     void TogglePause();
     void NotifyAudioClockChanged();
     void RequestStop();
