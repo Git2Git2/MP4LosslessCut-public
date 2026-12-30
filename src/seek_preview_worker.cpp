@@ -367,7 +367,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
                     selectedFrame->colorspace == AVCOL_SPC_BT709 ||
                     (selectedFrame->colorspace == AVCOL_SPC_UNSPECIFIED &&
                         selectedFrame->height >= 720);
-            } else if (!CopyPreviewFrameFallback(selectedFrame, result->frame)) {
+            } else if (!CopyPreviewFrame(selectedFrame, result->frame)) {
                 return false;
             }
             result->serial = serial;
