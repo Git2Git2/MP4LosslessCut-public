@@ -9,6 +9,7 @@ on:
       - shared-preview-navigation
   pull_request:
     branches:
+      - main
       - d3d11va-native-playback
   workflow_dispatch:
 
