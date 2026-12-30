@@ -95,7 +95,10 @@ void VideoPlayback::RequestStop()
 {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        startGate_->RequestStop(stopping_);
+        if (startGate_)
+            startGate_->RequestStop(stopping_);
+        else
+            stopping_.store(true);
     }
     condition_.notify_all();
 }
