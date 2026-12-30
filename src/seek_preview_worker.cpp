@@ -213,6 +213,8 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
                 PostPreviewFailure(window, message, latestSerial.load(), true);
         }
     } initializationGuard{ initialized, stopping_, latestSerial_, notifyWindow_, message_ };
+    // Callback state must outlive the decoder and format session.
+    SharedD3D11DecoderState hardwareState;
     // The interrupt context must outlive AVFormatContext, which retains its pointer.
     PreviewInterruptContext interruptContext;
     DecoderSession format;
@@ -232,8 +234,6 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
     }
     const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
     if (!decoder) return;
-
-    SharedD3D11DecoderState hardwareState;
 
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
