@@ -293,12 +293,11 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         // Keep the existing startup gate semantics, including slow seeks.
         if (!startup.ready) {
             startup.MarkReady();
-            if (startGate_)
-                startGate_->WaitUntilReleased(stopping_);
+            startGate_->WaitUntilReleased(stopping_);
             if (stopping_.load()) return false;
         }
 
-        if (!fallbackStarted && startGate_ && startGate_->audioAvailable.load() &&
+        if (!fallbackStarted && startGate_->audioAvailable.load() &&
             audioClockActive_) {
             // Hold the first video frame until the prepared audio clock actually
             // starts. This keeps the video timeline from running ahead while
@@ -365,7 +364,7 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                     stableFallbackClock = true;
                 }
                 // Covers audio startup failure when no clock ever started.
-                if (startGate_ && !startGate_->audioAvailable.load())
+                if (!startGate_->audioAvailable.load())
                     stableFallbackClock = true;
             }
             const bool timeReached = useAudioClock
