@@ -379,7 +379,12 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                     audioClockGeneration_ != observedAudioClockGeneration;
             };
             if (useAudioClock) {
-                condition_.wait(lock, interrupted);
+                const double remainingSeconds = (std::max)(0.0,
+                    targetSeconds - lastAudioElapsed - 0.002);
+                const auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(remainingSeconds));
+                condition_.wait_until(lock, deadline, interrupted);
             } else if (stableFallbackClock) {
                 const auto deadline = fallbackStart +
                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
