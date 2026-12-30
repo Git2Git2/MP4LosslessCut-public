@@ -10,6 +10,7 @@ extern "C" {
 }
 
 #include <cstdint>
+#include <functional>
 #include <utility>
 
 namespace
@@ -204,7 +205,7 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                     }
                 }
             } else {
-                startGate->SetAudioStartup(false, true);
+                startGate.SetAudioStartup(false, true);
             }
 
             std::wstring videoError;
@@ -213,9 +214,7 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                 videoStream->start_time != AV_NOPTS_VALUE ? videoStream->start_time : 0,
                 notifyWindow, frameMessage, audio_.ClockSource(),
                 audio_.ClockActiveSource(), startSeconds, startGate, renderer, videoError)) {
-                if (startGate) {
-                    startGate.SetVideoStartup(true, true);
-                }
+                startGate.SetVideoStartup(true, true);
                 audioPackets_.Close(true);
                 audio_.RequestStop();
                 audio_.Join();
