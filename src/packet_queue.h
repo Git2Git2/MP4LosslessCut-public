@@ -6,6 +6,7 @@
 #include <deque>
 #include <mutex>
 #include <utility>
+#include <windows.h>
 
 extern "C" {
 #include <libavcodec/packet.h>
@@ -44,7 +45,10 @@ public:
         ~Item() { av_packet_unref(&packet); }
     };
 
+    enum class TryPopResult { Item, Empty, Closed };
+
     PacketQueue() = default;
+    ~PacketQueue() { if (dataReadyEvent_) CloseHandle(dataReadyEvent_); }
     PacketQueue(const PacketQueue&) = delete;
     PacketQueue& operator=(const PacketQueue&) = delete;
 
@@ -75,6 +79,7 @@ public:
         bytes_ += packetBytes;
         lock.unlock();
         condition_.notify_one();
+        if (dataReadyEvent_) SetEvent(dataReadyEvent_);
         return true;
     }
 
@@ -96,6 +101,29 @@ public:
         return true;
     }
 
+    bool EnableDataReadyEvent()
+    {
+        if (dataReadyEvent_) return true;
+        dataReadyEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        return dataReadyEvent_ != nullptr;
+    }
+
+    HANDLE DataReadyEvent() const noexcept { return dataReadyEvent_; }
+
+    TryPopResult TryPop(Item& item, const std::atomic_bool& stopping)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (stopping.load()) return TryPopResult::Closed;
+        if (queue_.empty())
+            return closed_ ? TryPopResult::Closed : TryPopResult::Empty;
+        item = std::move(queue_.front());
+        bytes_ -= item.bytes;
+        queue_.pop_front();
+        lock.unlock();
+        condition_.notify_one();
+        return TryPopResult::Item;
+    }
+
     void Close(bool discardQueuedPackets)
     {
         {
@@ -107,6 +135,7 @@ public:
             }
         }
         condition_.notify_all();
+        if (dataReadyEvent_) SetEvent(dataReadyEvent_);
     }
 
     void Reset()
@@ -116,6 +145,7 @@ public:
             queue_.clear();
             bytes_ = 0;
             closed_ = false;
+            if (dataReadyEvent_) ResetEvent(dataReadyEvent_);
         }
         condition_.notify_all();
     }
@@ -126,4 +156,5 @@ private:
     std::deque<Item> queue_;
     std::size_t bytes_ = 0;
     bool closed_ = false;
+    HANDLE dataReadyEvent_ = nullptr;
 };
