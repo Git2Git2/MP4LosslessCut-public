@@ -65,7 +65,7 @@ PlaybackSession::~PlaybackSession()
 }
 
 bool PlaybackSession::Start(const std::wstring& path, HWND notifyWindow,
-    UINT frameMessage, double startSeconds, PlaybackStartGate* startGate,
+    UINT frameMessage, double startSeconds, PlaybackStartGate& startGate,
     VideoRenderer* renderer, std::wstring& error)
 {
     Stop();
@@ -80,7 +80,7 @@ bool PlaybackSession::Start(const std::wstring& path, HWND notifyWindow,
 
     try {
         worker_ = std::thread(&PlaybackSession::Run, this, path,
-            notifyWindow, frameMessage, startSeconds, startGate, renderer);
+            notifyWindow, frameMessage, startSeconds, std::ref(startGate), renderer);
     } catch (...) {
         stopping_.store(true);
         error = L"共有再生スレッドを開始できません。";
@@ -112,7 +112,7 @@ void PlaybackSession::Stop()
 }
 
 void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
-    UINT frameMessage, double startSeconds, PlaybackStartGate* startGate,
+    UINT frameMessage, double startSeconds, PlaybackStartGate& startGate,
     VideoRenderer* renderer)
 {
     struct StartupStatus
@@ -125,7 +125,7 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                 gate->SetStartupFailure();
             }
         }
-    } startup{ startGate };
+    } startup{ &startGate };
 
     try {
         const std::string utf8 = ToUtf8Path(path);
@@ -198,11 +198,11 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                     audioStream->start_time != AV_NOPTS_VALUE ? audioStream->start_time : 0,
                     startSeconds, startGate, &video_, audioError)) {
                     audioEnabled = false;
-                    if (startGate) {
-                        startGate->SetAudioStartup(false, true);
+                    {
+                        startGate.SetAudioStartup(false, true);
                     }
                 }
-            } else if (startGate) {
+            } else {
                 startGate->SetAudioStartup(false, true);
             }
 
@@ -213,7 +213,7 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                 notifyWindow, frameMessage, audio_.ClockSource(),
                 audio_.ClockActiveSource(), startSeconds, startGate, renderer, videoError)) {
                 if (startGate) {
-                    startGate->SetVideoStartup(true, true);
+                    startGate.SetVideoStartup(true, true);
                 }
                 audioPackets_.Close(true);
                 audio_.RequestStop();
