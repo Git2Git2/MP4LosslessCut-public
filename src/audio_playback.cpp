@@ -402,8 +402,8 @@ void AudioPlayback::Join()
     {
         std::lock_guard<std::mutex> lock(pauseMutex_);
         if (controlEvent_) { CloseHandle(controlEvent_); controlEvent_ = nullptr; }
+        startGate_ = nullptr;
     }
-    startGate_ = nullptr;
     videoPlayback_ = nullptr;
     packets_ = nullptr;
 }
