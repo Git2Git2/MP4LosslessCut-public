@@ -27,7 +27,7 @@ public:
 
     bool Start(PacketQueue* packets, AVCodecParameters* parameters,
         AVRational timeBase, std::int64_t streamStartTimestamp,
-        double startSeconds, PlaybackStartGate* startGate,
+        double startSeconds, PlaybackStartGate& startGate,
         VideoPlayback* videoPlayback, std::wstring& error);
     void TogglePause();
     void RequestStop();
