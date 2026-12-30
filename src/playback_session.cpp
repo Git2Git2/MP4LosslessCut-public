@@ -243,8 +243,8 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                 if (audioEnabled) {
                     queued = audioPackets_.Push(packet.value, stopping_,
                         kAudioQueueBytes, kAudioQueuePackets);
-                    if (!queued && startGate && startGate->audioReady.load() &&
-                        !startGate->audioAvailable.load())
+                    if (!queued && startGate.audioReady.load() &&
+                        !startGate.audioAvailable.load())
                         queued = true;
                 }
             } else if (packet.value->stream_index == videoIndex) {
