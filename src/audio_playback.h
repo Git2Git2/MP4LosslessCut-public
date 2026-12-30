@@ -1,5 +1,7 @@
 #pragma once
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -49,4 +51,5 @@ private:
     PlaybackStartGate* startGate_ = nullptr;
     VideoPlayback* videoPlayback_ = nullptr;
     PacketQueue* packets_ = nullptr;
+    HANDLE controlEvent_ = nullptr;
 };
