@@ -650,6 +650,9 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                 videoPlayback_->NotifyAudioClockChanged();
         }
 
+        if (!clientStarted && inputEnded && decoderFlushed && queuedBytes() == 0)
+            break;
+
         HANDLE waitHandles[3] = { controlEvent_, nullptr, nullptr };
         DWORD waitCount = 1;
         if (clientStarted)
@@ -691,9 +694,7 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
             }
             if (inputEnded && decoderFlushed && queuedBytes() == 0 && currentPadding == 0)
                 break;
-        } 
-        if (!clientStarted && inputEnded && decoderFlushed && queuedBytes() == 0)
-            break;
+        }
     }
 
     startGate_->SetAudioClockActive(clockActive_, false);
