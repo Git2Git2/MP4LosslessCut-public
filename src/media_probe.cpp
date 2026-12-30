@@ -500,11 +500,6 @@ bool ProbeMp4File(
             return false;
         }
 
-        if (!avcodec_find_decoder(audio->codec_id))
-        {
-            error = L"音声デコーダーが利用できません。";
-            return false;
-        }
     }
 
     for (unsigned int i = 0; i < owner.context->nb_streams; ++i) {
