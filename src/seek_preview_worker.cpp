@@ -5,7 +5,7 @@
 #include "seek_preview_worker.h"
 #include "decoder_session.h"
 #include "decoder_frame_loop.h"
-#include "d3d11_device.h"
+#include "d3d11_decoder.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -107,37 +107,8 @@ namespace
             delete result;
     }
 
-    struct PreviewHardwareState
+    bool CopyPreviewFrameFallback(const AVFrame* source, VideoFrame& output)
     {
-        AVPixelFormat pixelFormat = AV_PIX_FMT_NONE;
-        bool sharedDevice = false;
-    };
-
-    AVPixelFormat SelectPreviewHardwareFormat(AVCodecContext* context,
-        const AVPixelFormat* formats)
-    {
-        auto* state = static_cast<PreviewHardwareState*>(context->opaque);
-        if (state && formats) {
-            for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format) {
-                if (*format == state->pixelFormat) {
-                    return *format;
-                }
-            }
-        }
-        return formats ? formats[0] : AV_PIX_FMT_NONE;
-    }
-
-    bool CopyPreviewFrameForDecoder(const AVFrame* source, AVFrame* transferFrame,
-        AVPixelFormat hardwareFormat, VideoFrame& output)
-    {
-        if (source && source->format == hardwareFormat &&
-            hardwareFormat != AV_PIX_FMT_NONE) {
-            if (!transferFrame || av_hwframe_transfer_data(transferFrame, source, 0) < 0)
-                return false;
-            const bool copied = CopyPreviewFrame(transferFrame, output);
-            av_frame_unref(transferFrame);
-            return copied;
-        }
         return CopyPreviewFrame(source, output);
     }
 }
@@ -262,74 +233,46 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
     const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
     if (!decoder) return;
 
-    PreviewHardwareState hardwareState;
-    AVBufferRef* hardwareDevice = nullptr;
-    struct HardwareDeviceCleanup
-    {
-        AVBufferRef*& value;
-        ~HardwareDeviceCleanup() { av_buffer_unref(&value); }
-    } hardwareDeviceCleanup{ hardwareDevice };
-    for (int index = 0;; ++index) {
-        const AVCodecHWConfig* config = avcodec_get_hw_config(decoder, index);
-        if (!config) break;
-        if (config->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
-            (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
-            hardwareState.pixelFormat = config->pix_fmt;
-            hardwareDevice = CreateSharedD3D11Device(renderer_);
-            hardwareState.sharedDevice = hardwareDevice != nullptr;
-            if (!hardwareDevice &&
-                av_hwdevice_ctx_create(&hardwareDevice, AV_HWDEVICE_TYPE_D3D11VA,
-                    nullptr, nullptr, 0) < 0) {
-                hardwareState.pixelFormat = AV_PIX_FMT_NONE;
-                hardwareDevice = nullptr;
-            }
-            break;
-        }
-    }
+    SharedD3D11DecoderState hardwareState;
 
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     AVFrame* lastFrame = av_frame_alloc();
-    AVFrame* transferFrame = av_frame_alloc();
     struct AvFrameCleanup
     {
         AVPacket*& packet;
         AVFrame*& frame;
         AVFrame*& lastFrame;
-        AVFrame*& transferFrame;
         ~AvFrameCleanup()
         {
             av_packet_free(&packet);
             av_frame_free(&frame);
             av_frame_free(&lastFrame);
-            av_frame_free(&transferFrame);
         }
-    } avFrameCleanup{ packet, frame, lastFrame, transferFrame };
+    } avFrameCleanup{ packet, frame, lastFrame };
     bool decoderOpened = false;
+    bool hardwareConfigured = false;
     if (format.PrepareDecoder(stream, decoder) >= 0) {
         AVCodecContext* codec = format.GetDecoder();
         // Avoid frame-thread pipeline latency when decoding a seek preview.
         codec->thread_count = 2;
         codec->thread_type = FF_THREAD_SLICE;
-        if (hardwareDevice && hardwareState.pixelFormat != AV_PIX_FMT_NONE) {
-            codec->opaque = &hardwareState;
-            codec->get_format = SelectPreviewHardwareFormat;
-            codec->hw_device_ctx = av_buffer_ref(hardwareDevice);
-        }
+        hardwareConfigured = ConfigureSharedD3D11Decoder(
+            codec, decoder, renderer_, &hardwareState);
         decoderOpened = format.OpenDecoder() >= 0;
     }
-    if (!decoderOpened && hardwareDevice) {
-        // Hardware initialization is optional. Recreate a clean software
-        // decoder when D3D11VA is unavailable for this stream or driver.
+    if (!decoderOpened && hardwareConfigured) {
+        // If shared D3D11 initialization fails, retry with the software decoder.
+        hardwareState.enabled = false;
+        hardwareState.pixelFormat = AV_PIX_FMT_NONE;
         if (format.PrepareDecoder(stream, decoder) >= 0) {
-            hardwareState.pixelFormat = AV_PIX_FMT_NONE;
             AVCodecContext* codec = format.GetDecoder();
             codec->thread_count = 2;
             codec->thread_type = FF_THREAD_SLICE;
             decoderOpened = format.OpenDecoder() >= 0;
         }
     }
-    if (!decoderOpened || !packet || !frame || !lastFrame || !transferFrame)
+    if (!decoderOpened || !packet || !frame || !lastFrame)
         return;
     AVCodecContext* codec = format.GetDecoder();
     initialized = true;
@@ -378,7 +321,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
             const auto* hwFrames = selectedFrame && selectedFrame->hw_frames_ctx
                 ? reinterpret_cast<const AVHWFramesContext*>(
                     selectedFrame->hw_frames_ctx->data) : nullptr;
-            const bool gpuFrame = hardwareState.sharedDevice &&
+            const bool gpuFrame = hardwareState.enabled &&
                 selectedFrame && selectedFrame->format == hardwareState.pixelFormat &&
                 selectedFrame->format == AV_PIX_FMT_D3D11 &&
                 selectedFrame->data[0] && hwFrames &&
@@ -424,8 +367,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
                     selectedFrame->colorspace == AVCOL_SPC_BT709 ||
                     (selectedFrame->colorspace == AVCOL_SPC_UNSPECIFIED &&
                         selectedFrame->height >= 720);
-            } else if (!CopyPreviewFrameForDecoder(
-                selectedFrame, transferFrame, hardwareState.pixelFormat, result->frame)) {
+            } else if (!CopyPreviewFrameFallback(selectedFrame, result->frame)) {
                 return false;
             }
             result->serial = serial;
