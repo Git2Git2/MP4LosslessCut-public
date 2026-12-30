@@ -559,14 +559,12 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         };
 
         PacketQueue::Item packet;
-        bool inputQueueEmpty = false;
         while (!inputEnded && !stopping_.load() && !paused_.load() &&
             queuedBytes() < maxQueuedBytes) {
             const auto popResult = packets
                 ? packets->TryPop(packet, stopping_)
                 : PacketQueue::TryPopResult::Closed;
             if (popResult == PacketQueue::TryPopResult::Empty) {
-                inputQueueEmpty = true;
                 break;
             }
             if (popResult == PacketQueue::TryPopResult::Closed) {
