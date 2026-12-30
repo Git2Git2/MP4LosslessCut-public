@@ -11,6 +11,7 @@
 
 #include "media_probe.h"
 #include "navigation_logic.h"
+#include "d3d11_decoder.h"
 
 struct AVFrame;
 struct AVPacket;
@@ -40,7 +41,7 @@ public:
     bool HasSession() const noexcept { return sessionReady_.load(); }
     bool Start(const std::wstring& path, double currentSeconds,
         NavigationKind kind, HWND notifyWindow, UINT completedMessage,
-        std::uint64_t generation, std::wstring& error);
+        std::uint64_t generation, VideoRenderer* renderer, std::wstring& error);
 
 private:
     struct Request
@@ -60,6 +61,8 @@ private:
         std::unique_ptr<AVFrame, void(*)(AVFrame*)>& lastFrame);
     std::thread worker_;
     std::unique_ptr<class DecoderSession> format_;
+    VideoRenderer* renderer_ = nullptr;
+    SharedD3D11DecoderState hardwareState_;
     std::atomic_bool cancelled_{ false };
     std::atomic_bool sessionReady_{ false };
     std::atomic_bool workerRunning_{ false };

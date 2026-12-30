@@ -5,6 +5,7 @@
 #include "navigation_worker.h"
 #include "decoder_session.h"
 #include "decoder_frame_loop.h"
+#include "d3d11_decoder.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -44,58 +45,30 @@ namespace
         return value;
     }
 
-    bool CopyDecodedFrame(const AVFrame* source, VideoFrame& output)
-    {
-        const auto format = static_cast<AVPixelFormat>(source->format);
-        if (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P)
-            return false;
-        const int width = source->width, height = source->height;
-        if (!IsSupportedFrameSize(width, height) ||
-            !source->data[0] || !source->data[1] || !source->data[2])
-            return false;
-        const int chromaWidth = (width + 1) / 2;
-        const int chromaHeight = (height + 1) / 2;
-        if (source->linesize[0] < width ||
-            source->linesize[1] < chromaWidth || source->linesize[2] < chromaWidth)
-            return false;
-
-        output.width = width;
-        output.height = height;
-        output.fullRange = format == AV_PIX_FMT_YUVJ420P ||
-            source->color_range == AVCOL_RANGE_JPEG;
-        output.bt709 = source->colorspace == AVCOL_SPC_BT709 ||
-            (source->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
-        output.y.resize(static_cast<size_t>(width) * height);
-        output.u.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
-        output.v.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
-        for (int row = 0; row < height; ++row)
-            std::memcpy(output.y.data() + static_cast<size_t>(row) * width,
-                source->data[0] + static_cast<ptrdiff_t>(row) * source->linesize[0], width);
-        for (int row = 0; row < chromaHeight; ++row) {
-            std::memcpy(output.u.data() + static_cast<size_t>(row) * chromaWidth,
-                source->data[1] + static_cast<ptrdiff_t>(row) * source->linesize[1], chromaWidth);
-            std::memcpy(output.v.data() + static_cast<size_t>(row) * chromaWidth,
-                source->data[2] + static_cast<ptrdiff_t>(row) * source->linesize[2], chromaWidth);
-        }
-        return true;
-    }
-
     bool HoldDecodedFrame(const AVFrame* source, VideoFrame& metadata,
         std::shared_ptr<AVFrame>& held)
     {
-        if (!source) return false;
-        const auto format = static_cast<AVPixelFormat>(source->format);
-        const int width = source->width;
-        const int height = source->height;
-        const int chromaWidth = (width + 1) / 2;
-        if ((format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) ||
-            !IsSupportedFrameSize(width, height) ||
-            !source->data[0] || !source->data[1] || !source->data[2] ||
-            source->linesize[0] < width ||
-            source->linesize[1] < chromaWidth ||
-            source->linesize[2] < chromaWidth)
+        if (!source || !IsSupportedFrameSize(source->width, source->height))
             return false;
-
+        const auto format = static_cast<AVPixelFormat>(source->format);
+        if (format == AV_PIX_FMT_D3D11) {
+            const auto* frames = source->hw_frames_ctx
+                ? reinterpret_cast<const AVHWFramesContext*>(source->hw_frames_ctx->data)
+                : nullptr;
+            if (!source->data[0] || !frames ||
+                frames->sw_format != AV_PIX_FMT_NV12 ||
+                (source->width & 1) || (source->height & 1))
+                return false;
+        } else if (format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) {
+            const int chromaWidth = (source->width + 1) / 2;
+            if (!source->data[0] || !source->data[1] || !source->data[2] ||
+                source->linesize[0] < source->width ||
+                source->linesize[1] < chromaWidth ||
+                source->linesize[2] < chromaWidth)
+                return false;
+        } else {
+            return false;
+        }
         AVFrame* copy = av_frame_alloc();
         if (!copy || av_frame_ref(copy, source) < 0) {
             av_frame_free(&copy);
@@ -103,12 +76,12 @@ namespace
         }
         held = std::shared_ptr<AVFrame>(copy,
             [](AVFrame* value) { av_frame_free(&value); });
-        metadata.width = width;
-        metadata.height = height;
+        metadata.width = source->width;
+        metadata.height = source->height;
         metadata.fullRange = format == AV_PIX_FMT_YUVJ420P ||
             source->color_range == AVCOL_RANGE_JPEG;
         metadata.bt709 = source->colorspace == AVCOL_SPC_BT709 ||
-            (source->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
+            (source->colorspace == AVCOL_SPC_UNSPECIFIED && source->height >= 720);
         return true;
     }
 
@@ -158,11 +131,13 @@ void NavigationWorker::CancelAndJoin()
         stopRequested_ = false;
         awaitingAckId_ = 0;
     }
+    renderer_ = nullptr;
+    hardwareState_ = SharedD3D11DecoderState{};
 }
 
 bool NavigationWorker::Start(const std::wstring& path, double currentSeconds,
     NavigationKind kind, HWND notifyWindow, UINT completedMessage,
-    std::uint64_t generation, std::wstring& error)
+    std::uint64_t generation, VideoRenderer* renderer, std::wstring& error)
 {
     error.clear();
     const auto setStartError = [&error](const wchar_t* message) noexcept {
@@ -182,6 +157,8 @@ bool NavigationWorker::Start(const std::wstring& path, double currentSeconds,
     try {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!worker_.joinable()) {
+            renderer_ = renderer;
+            hardwareState_ = SharedD3D11DecoderState{};
             cancelled_.store(false);
             stopRequested_ = false;
             requestPending_ = false;
@@ -381,8 +358,18 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                     fail(L"この映像コーデックのデコーダーがありません。");
                 } else if (!decoderReady && decoder &&
                     format.PrepareDecoder(stream, decoder) >= 0) {
-                    format.GetDecoder()->thread_count = 1;
+                    AVCodecContext* navigationCodec = format.GetDecoder();
+                    navigationCodec->thread_count = 1;
+                    const bool configuredHardware = ConfigureSharedD3D11Decoder(
+                        navigationCodec, decoder, renderer_, &hardwareState_);
                     decoderReady = format.OpenDecoder() >= 0;
+                    if (!decoderReady && configuredHardware) {
+                        hardwareState_ = SharedD3D11DecoderState{};
+                        if (format.PrepareDecoder(stream, decoder) >= 0) {
+                            format.GetDecoder()->thread_count = 1;
+                            decoderReady = format.OpenDecoder() >= 0;
+                        }
+                    }
                 }
                 if (result->error.empty() && (!packet || !frame ||
                     ((kind == NavigationKind::LastFrame || previousDirection) &&
@@ -502,8 +489,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                                         return true;
                                     }
                                     if (!previous && eligible && !selected) {
-                                        if (!HoldDecodedFrame(decoded, result->frame, result->avFrame) &&
-                                            !CopyDecodedFrame(decoded, result->frame)) {
+                                        if (!HoldDecodedFrame(decoded, result->frame, result->avFrame)) {
                                             fail(L"選択フレームの画素形式には対応していません。");
                                             return false;
                                         }
@@ -541,8 +527,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
 
                                 if (!cancelled_.load() && selected && result->error.empty() &&
                                     (kind == NavigationKind::LastFrame || previousDirection) &&
-                                    !HoldDecodedFrame(lastFrame.get(), result->frame, result->avFrame) &&
-                                    !CopyDecodedFrame(lastFrame.get(), result->frame)) {
+                                    !HoldDecodedFrame(lastFrame.get(), result->frame, result->avFrame)) {
                                     fail(kind == NavigationKind::LastFrame
                                         ? L"最終フレームの画素形式には対応していません。"
                                         : L"選択フレームの画素形式には対応していません。");

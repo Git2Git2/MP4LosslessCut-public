@@ -514,6 +514,14 @@ bool VideoRenderer::SetFrameLocked(const VideoFrameView& frame, std::wstring& er
     impl_->retainedNv12YView.Reset();
     impl_->retainedNv12UvView.Reset();
     impl_->retainedNv12Texture.Reset();
+    for (auto& entry : impl_->nv12ViewCache) {
+        entry.yView.Reset();
+        entry.uvView.Reset();
+        entry.texture.Reset();
+        entry.textureDesc = {};
+        entry.arraySlice = 0;
+    }
+    impl_->nextNv12CacheEntry = 0;
     const float constants[8] = {
         frame.fullRange ? 1.0f : 0.0f, frame.bt709 ? 1.0f : 0.0f, 0.0f, 0.0f,
         1.0f, 1.0f, 0.0f, 0.0f
@@ -583,7 +591,7 @@ void VideoRenderer::TrimD3D11ViewCache()
     if (activeEntry && activeEntry->texture) {
         D3D11_TEXTURE2D_DESC sourceDesc{};
         activeEntry->texture->GetDesc(&sourceDesc);
-        if (sourceDesc.ArraySize > 1) {
+        if (sourceDesc.ArraySize >= 1) {
             D3D11_TEXTURE2D_DESC retainedDesc = sourceDesc;
             retainedDesc.ArraySize = 1;
             retainedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;

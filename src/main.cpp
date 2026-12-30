@@ -19,6 +19,7 @@ extern "C"
 #include <libavutil/log.h>
 #include <libavutil/frame.h>
 #include <libavutil/pixfmt.h>
+#include <libavutil/hwcontext.h>
 }
 
 #include <algorithm>
@@ -150,6 +151,7 @@ namespace
     std::atomic_bool g_cancelSave{ false };
 
     NavigationWorker g_navigationWorker;
+    std::shared_ptr<AVFrame> g_navigationDisplayedFrame;
     bool g_navigationActive = false;
     std::uint64_t g_navigationGeneration = 0;
 
@@ -350,6 +352,7 @@ namespace
         g_playbackSession.SetPositionSeconds(0.0);
         g_videoRenderer.ReleaseFrameResources();
         g_seekPreviewDisplayedFrame.reset();
+        g_navigationDisplayedFrame.reset();
         ResetTimeLabel();
         if (window)
             SetWindowTextW(window, L"無劣化 MP4 カット");
@@ -362,6 +365,8 @@ namespace
     {
         ++g_navigationGeneration;
         g_navigationWorker.CancelAndJoin();
+        g_videoRenderer.TrimD3D11ViewCache();
+        g_navigationDisplayedFrame.reset();
         if (window) {
             MSG stale{};
             while (PeekMessageW(&stale, window, kNavigationCompletedMessage,
@@ -402,7 +407,6 @@ namespace
             StopSeekPreview(window);
             CancelPlaybackStartup(window);
             g_playbackSession.Stop();
-            g_videoRenderer.TrimD3D11ViewCache();
             DiscardQueuedPlaybackMessages(window);
 
             g_playbackActive = false;
@@ -413,7 +417,8 @@ namespace
         std::wstring error;
         g_navigationActive = true;
         if (!g_navigationWorker.Start(g_sourcePath, currentSeconds, kind,
-            window, kNavigationCompletedMessage, g_navigationGeneration, error)) {
+            window, kNavigationCompletedMessage, g_navigationGeneration,
+            &g_videoRenderer, error)) {
             g_navigationActive = false;
             StopNavigationRepeat(window);
             SetStatusMessage(error.c_str());
@@ -452,37 +457,60 @@ namespace
         std::wstring renderError;
         bool rendered = false;
         if (owned->avFrame) {
-            const AVFrame* cpu = owned->avFrame.get();
-            const auto format = static_cast<AVPixelFormat>(cpu->format);
-            const int chromaWidth = (cpu->width + 1) / 2;
-            if ((format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) &&
-                IsSupportedFrameSize(cpu->width, cpu->height) &&
-                cpu->data[0] && cpu->data[1] && cpu->data[2] &&
-                cpu->linesize[0] >= cpu->width &&
-                cpu->linesize[1] >= chromaWidth &&
-                cpu->linesize[2] >= chromaWidth) {
-                VideoFrameView view{};
-                view.width = owned->frame.width;
-                view.height = owned->frame.height;
-                view.fullRange = owned->frame.fullRange;
-                view.bt709 = owned->frame.bt709;
-                view.timestampValid = owned->frame.timestampValid;
-                view.pts = owned->frame.pts;
-                view.timeBaseNum = owned->frame.timeBaseNum;
-                view.timeBaseDen = owned->frame.timeBaseDen;
-                view.seconds = owned->frame.seconds;
-                view.planes[0] = cpu->data[0];
-                view.planes[1] = cpu->data[1];
-                view.planes[2] = cpu->data[2];
-                view.strides[0] = cpu->linesize[0];
-                view.strides[1] = cpu->linesize[1];
-                view.strides[2] = cpu->linesize[2];
-                rendered = g_videoRenderer.SetFrame(view, renderError);
+            const AVFrame* decoded = owned->avFrame.get();
+            const auto format = static_cast<AVPixelFormat>(decoded->format);
+            if (format == AV_PIX_FMT_D3D11) {
+                const auto* frames = decoded->hw_frames_ctx
+                    ? reinterpret_cast<const AVHWFramesContext*>(decoded->hw_frames_ctx->data)
+                    : nullptr;
+                if (decoded->data[0] && frames &&
+                    frames->sw_format == AV_PIX_FMT_NV12 &&
+                    IsSupportedFrameSize(decoded->width, decoded->height) &&
+                    !(decoded->width & 1) && !(decoded->height & 1)) {
+                    rendered = g_videoRenderer.SetD3D11Frame(
+                        reinterpret_cast<ID3D11Texture2D*>(decoded->data[0]),
+                        static_cast<UINT>(reinterpret_cast<std::uintptr_t>(decoded->data[1])),
+                        decoded->width, decoded->height,
+                        owned->frame.fullRange, owned->frame.bt709, renderError);
+                    if (rendered && g_repeatHeld)
+                        g_navigationDisplayedFrame = std::move(owned->avFrame);
+                } else {
+                    renderError = L"D3D11ナビゲーション映像の形式が不正です。";
+                }
+            } else if (format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) {
+                const int chromaWidth = (decoded->width + 1) / 2;
+                if (IsSupportedFrameSize(decoded->width, decoded->height) &&
+                    decoded->data[0] && decoded->data[1] && decoded->data[2] &&
+                    decoded->linesize[0] >= decoded->width &&
+                    decoded->linesize[1] >= chromaWidth &&
+                    decoded->linesize[2] >= chromaWidth) {
+                    VideoFrameView view{};
+                    view.width = owned->frame.width;
+                    view.height = owned->frame.height;
+                    view.fullRange = owned->frame.fullRange;
+                    view.bt709 = owned->frame.bt709;
+                    view.timestampValid = owned->frame.timestampValid;
+                    view.pts = owned->frame.pts;
+                    view.timeBaseNum = owned->frame.timeBaseNum;
+                    view.timeBaseDen = owned->frame.timeBaseDen;
+                    view.seconds = owned->frame.seconds;
+                    view.planes[0] = decoded->data[0];
+                    view.planes[1] = decoded->data[1];
+                    view.planes[2] = decoded->data[2];
+                    view.strides[0] = decoded->linesize[0];
+                    view.strides[1] = decoded->linesize[1];
+                    view.strides[2] = decoded->linesize[2];
+                    rendered = g_videoRenderer.SetFrame(view, renderError);
+                    if (rendered)
+                        g_navigationDisplayedFrame.reset();
+                } else {
+                    renderError = L"CPUナビゲーション映像の形式が不正です。";
+                }
             } else {
-                renderError = L"CPUプレビュー映像の形式が不正です。";
+                renderError = L"ナビゲーション映像の形式が対応していません。";
             }
         } else {
-            rendered = g_videoRenderer.SetFrame(owned->frame, renderError);
+            renderError = L"ナビゲーション映像フレームを保持できませんでした。";
         }
         if (!rendered) {
             StopNavigationRepeat(GetParent(g_playButton));
@@ -490,8 +518,12 @@ namespace
             UpdateBoundaryUi();
             return;
         }
-        if (!g_repeatHeld)
+        if (!g_repeatHeld) {
             g_navigationWorker.CancelAndJoin();
+            g_videoRenderer.TrimD3D11ViewCache();
+            g_navigationDisplayedFrame.reset();
+            owned->avFrame.reset();
+        }
         g_playbackSession.SetPositionSeconds(owned->seconds);
         g_displayedFramePoint = BoundaryPoint{};
         if (owned->frame.timestampValid) {
@@ -1341,8 +1373,11 @@ namespace
         KillTimer(window, kNavigationRepeatTimerId);
         g_repeatHeld = false;
         g_repeatButton = nullptr;
-        if (!g_navigationActive)
+        if (!g_navigationActive) {
             g_navigationWorker.CancelAndJoin();
+            g_videoRenderer.TrimD3D11ViewCache();
+            g_navigationDisplayedFrame.reset();
+        }
     }
 
     LRESULT CALLBACK NavigationButtonSubclassProc(HWND control, UINT message,
