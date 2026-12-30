@@ -285,8 +285,8 @@ void NavigationWorker::Run() noexcept
                 return stopRequested_ || requestPending_;
             });
             if (!interrupted) {
-                av_packet_unref(packet.value);
-                av_frame_unref(frame.value);
+                if (packet.value) av_packet_unref(packet.value);
+                if (frame.value) av_frame_unref(frame.value);
                 lastFrame.reset();
                 format_.reset();
                 sessionPath_.clear();
