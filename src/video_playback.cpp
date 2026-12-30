@@ -40,7 +40,7 @@ bool VideoPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
     HWND notifyWindow, UINT frameMessage,
     const std::atomic<double>* audioClock,
     const std::atomic_bool* audioClockActive, double startSeconds,
-    PlaybackStartGate* startGate, VideoRenderer* renderer, std::wstring& error)
+    PlaybackStartGate& startGate, VideoRenderer* renderer, std::wstring& error)
 {
     Stop();
     if (!packets || !parameters) {
@@ -53,7 +53,7 @@ bool VideoPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
     audioClock_ = audioClock;
     audioClockActive_ = audioClockActive;
     audioClockOrigin_ = audioClock ? audioClock->load() : startSeconds;
-    startGate_ = startGate;
+    startGate_ = &startGate;
     positionSeconds_.store(startSeconds);
     stopping_.store(false);
     {
@@ -95,10 +95,7 @@ void VideoPlayback::RequestStop()
 {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (startGate_)
-            startGate_->RequestStop(stopping_);
-        else
-            stopping_.store(true);
+        startGate_->RequestStop(stopping_);
     }
     condition_.notify_all();
 }
@@ -312,7 +309,7 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
             // The startup gate is released only after audio initialization has
             // completed. If a clock started and stopped before the first timing
             // sample, preserve its final position before switching to fallback.
-            const bool clockStarted = startGate_ && audioClock_ &&
+            const bool clockStarted = audioClock_ &&
                 startGate_->audioClockEverStarted.load();
             const bool clockActive = audioClockActive_ && audioClockActive_->load();
             if (clockStarted && !clockActive) {
@@ -323,7 +320,7 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                         std::chrono::duration<double>(lastAudioElapsed));
                 stableFallbackClock = true;
             } else {
-                if (startGate_ && !startGate_->audioAvailable.load())
+                if (!startGate_->audioAvailable.load())
                     stableFallbackClock = true;
                 fallbackStart = std::chrono::steady_clock::now();
             }
@@ -355,7 +352,7 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                             std::chrono::duration<double>(lastAudioElapsed));
                     audioClockWasActive = false;
                     stableFallbackClock = true;
-                } else if (startGate_ && audioClock_ &&
+                } else if (audioClock_ &&
                     startGate_->audioClockEverStarted.load() && !stableFallbackClock) {
                     // The clock may start and stop before this thread samples
                     // its active state. Preserve its final position once, then
@@ -390,9 +387,11 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                         std::chrono::duration<double>(targetSeconds));
                 condition_.wait_until(lock, deadline, interrupted);
             } else {
-                // Keep short polling while an audio clock may start or may
-                // have ended, so clock-source transitions remain responsive.
-                condition_.wait_for(lock, std::chrono::milliseconds(5), interrupted);
+                // A mandatory startup gate guarantees that the audio clock
+                // has started or audio has been declared unavailable.
+                condition_.wait_until(lock,
+                    fallbackStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(targetSeconds)), interrupted);
             }
         }
         if (stopping_.load()) return false;
