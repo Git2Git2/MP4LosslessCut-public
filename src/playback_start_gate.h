@@ -11,6 +11,7 @@ struct PlaybackStartGate
     std::atomic_bool audioReady{ false };
     std::atomic_bool videoFailed{ false };
     std::atomic_bool audioAvailable{ false };
+    std::atomic_bool audioClockEverStarted{ false };
     std::atomic_bool released{ false };
 
     void Reset()
@@ -20,6 +21,7 @@ struct PlaybackStartGate
         audioReady.store(false);
         videoFailed.store(false);
         audioAvailable.store(false);
+        audioClockEverStarted.store(false);
         released.store(false);
     }
 
@@ -69,6 +71,8 @@ struct PlaybackStartGate
         {
             std::lock_guard<std::mutex> lock(mutex_);
             clockActive.store(active);
+            if (active)
+                audioClockEverStarted.store(true);
         }
         condition_.notify_all();
     }
@@ -95,7 +99,8 @@ struct PlaybackStartGate
     {
         std::unique_lock<std::mutex> lock(mutex_);
         condition_.wait(lock, [&] {
-            return stopping.load() || !audioAvailable.load() || clockActive.load();
+            return stopping.load() || !audioAvailable.load() ||
+                clockActive.load() || audioClockEverStarted.load();
         });
     }
 

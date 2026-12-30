@@ -15,6 +15,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -273,6 +274,26 @@ void NavigationWorker::Run() noexcept
                 return stopRequested_ ||
                     (!awaitingAck_ && awaitingAckId_ == request.requestId);
             });
+            if (stopRequested_)
+                break;
+
+            // Release the idle decoder session only after the UI has finished
+            // consuming the result. A new request cancels the timeout.
+            const auto idleDeadline = std::chrono::steady_clock::now() +
+                std::chrono::seconds(5);
+            const bool interrupted = condition_.wait_until(lock, idleDeadline, [&] {
+                return stopRequested_ || requestPending_;
+            });
+            if (!interrupted) {
+                av_packet_unref(packet.value);
+                av_frame_unref(frame.value);
+                lastFrame.reset();
+                format_.reset();
+                sessionPath_.clear();
+                cursorValid_ = false;
+                cursorUs_ = 0;
+                sessionReady_.store(false);
+            }
             if (stopRequested_)
                 break;
         }

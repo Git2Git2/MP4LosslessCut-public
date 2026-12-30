@@ -338,10 +338,23 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         }
         if (!fallbackStarted) {
             // The startup gate is released only after audio initialization has
-            // completed, so this is the first reliable no-audio determination.
-            if (startGate_ && !startGate_->audioAvailable.load())
+            // completed. If a clock started and stopped before the first timing
+            // sample, preserve its final position before switching to fallback.
+            const bool clockStarted = startGate_ && audioClock_ &&
+                startGate_->audioClockEverStarted.load();
+            const bool clockActive = audioClockActive_ && audioClockActive_->load();
+            if (clockStarted && !clockActive) {
+                lastAudioElapsed = (std::max)(0.0,
+                    audioClock_->load() - audioClockOrigin_);
+                fallbackStart = std::chrono::steady_clock::now() -
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(lastAudioElapsed));
                 stableFallbackClock = true;
-            fallbackStart = std::chrono::steady_clock::now();
+            } else {
+                if (startGate_ && !startGate_->audioAvailable.load())
+                    stableFallbackClock = true;
+                fallbackStart = std::chrono::steady_clock::now();
+            }
             fallbackStarted = true;
         }
 
@@ -370,9 +383,19 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
                             std::chrono::duration<double>(lastAudioElapsed));
                     audioClockWasActive = false;
                     stableFallbackClock = true;
+                } else if (startGate_ && audioClock_ &&
+                    startGate_->audioClockEverStarted.load() && !stableFallbackClock) {
+                    // The clock may start and stop before this thread samples
+                    // its active state. Preserve its final position once, then
+                    // continue from a stable fallback clock without polling.
+                    lastAudioElapsed = (std::max)(0.0,
+                        audioClock_->load() - audioClockOrigin_);
+                    fallbackStart = std::chrono::steady_clock::now() -
+                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double>(lastAudioElapsed));
+                    stableFallbackClock = true;
                 }
-                // Covers audio startup failure or a clock that stops before
-                // the first timing sample observes it as active.
+                // Covers audio startup failure when no clock ever started.
                 if (startGate_ && !startGate_->audioAvailable.load())
                     stableFallbackClock = true;
             }
