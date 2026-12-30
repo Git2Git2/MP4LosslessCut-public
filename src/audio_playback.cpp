@@ -377,9 +377,9 @@ void AudioPlayback::TogglePause()
     {
         std::lock_guard<std::mutex> lock(pauseMutex_);
         paused_.store(!paused_.load());
+        if (controlEvent_) SetEvent(controlEvent_);
     }
     pauseCondition_.notify_all();
-    if (controlEvent_) SetEvent(controlEvent_);
 }
 
 void AudioPlayback::RequestStop()
@@ -390,15 +390,18 @@ void AudioPlayback::RequestStop()
             startGate_->RequestStop(stopping_);
         else
             stopping_.store(true);
+        if (controlEvent_) SetEvent(controlEvent_);
     }
     pauseCondition_.notify_all();
-    if (controlEvent_) SetEvent(controlEvent_);
 }
 
 void AudioPlayback::Join()
 {
     if (worker_.joinable()) worker_.join();
-    if (controlEvent_) { CloseHandle(controlEvent_); controlEvent_ = nullptr; }
+    {
+        std::lock_guard<std::mutex> lock(pauseMutex_);
+        if (controlEvent_) { CloseHandle(controlEvent_); controlEvent_ = nullptr; }
+    }
     startGate_ = nullptr;
     videoPlayback_ = nullptr;
     packets_ = nullptr;
