@@ -22,7 +22,7 @@ public:
     PlaybackSession& operator=(const PlaybackSession&) = delete;
 
     bool Start(const std::wstring& path, HWND notifyWindow, UINT frameMessage,
-        double startSeconds, PlaybackStartGate* startGate,
+        double startSeconds, PlaybackStartGate& startGate,
         VideoRenderer* renderer, std::wstring& error);
     void TogglePause();
     void Stop();
@@ -35,7 +35,7 @@ public:
 
 private:
     void Run(std::wstring path, HWND notifyWindow, UINT frameMessage,
-        double startSeconds, PlaybackStartGate* startGate, VideoRenderer* renderer);
+        double startSeconds, PlaybackStartGate& startGate, VideoRenderer* renderer);
 
     std::thread worker_;
     std::atomic_bool stopping_{ false };
