@@ -3,6 +3,10 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <memory>
+
+struct AVFrame;
+class VideoRenderer;
 
 constexpr int kMaxVideoWidth = 3840;
 constexpr int kMaxVideoHeight = 2160;
@@ -24,6 +28,7 @@ struct VideoFrame
     int timeBaseNum = 0;
     int timeBaseDen = 1;
     double seconds = 0.0;
+    std::shared_ptr<AVFrame> decodedFrame;
     std::vector<uint8_t> y;
     std::vector<uint8_t> u;
     std::vector<uint8_t> v;
@@ -53,5 +58,6 @@ bool ProbeMp4File(
     const std::wstring& path,
     const std::atomic_bool& cancelled,
     std::wstring& error,
+    VideoRenderer* renderer,
     VideoFrame& firstFrame,
     double& durationSeconds);
