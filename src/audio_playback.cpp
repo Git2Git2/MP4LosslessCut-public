@@ -346,19 +346,22 @@ bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
         return false;
     }
     stopping_.store(false);
-    paused_.store(false);
     clockSeconds_.store(startSeconds);
     startGate_ = &startGate;
     videoPlayback_ = videoPlayback;
-    startGate_->SetAudioClockActive(clockActive_, false);
     packets_ = packets;
-    controlEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    {
+        std::lock_guard<std::mutex> lock(pauseMutex_);
+        paused_.store(false);
+        controlEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
     if (!controlEvent_) {
         packets_ = nullptr;
         videoPlayback_ = nullptr;
         error = L"音声制御イベントを作成できません。";
         return false;
     }
+    startGate_->SetAudioClockActive(clockActive_, false);
     try {
         worker_ = std::thread(&AudioPlayback::Run, this, packets, parameters,
             timeBase, streamStartTimestamp, startSeconds);
