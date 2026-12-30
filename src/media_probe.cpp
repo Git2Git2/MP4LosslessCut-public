@@ -120,6 +120,7 @@ namespace
             return false;
         }
 
+        SharedD3D11DecoderState hardwareState;
         CodecOwner codec;
         codec.context = avcodec_alloc_context3(decoder);
         PacketOwner packet;
@@ -140,7 +141,6 @@ namespace
         // This decoder is used only to obtain the first display frame.
         // Avoid FFmpeg's automatic worker-thread allocation for this short task.
         codec.context->thread_count = 1;
-        SharedD3D11DecoderState hardwareState;
         const bool hardwareConfigured = ConfigureSharedD3D11Decoder(
             codec.context, decoder, renderer, &hardwareState);
         result = avcodec_open2(codec.context, decoder, nullptr);
