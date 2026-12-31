@@ -78,14 +78,17 @@ public:
         if (closed_ || stopping.load())
             return false;
 
+        const bool queueWasEmpty = queue_.empty();
         queue_.emplace_back();
         Item& item = queue_.back();
         av_packet_move_ref(&item.packet, packet);
         item.bytes = packetBytes;
         bytes_ += packetBytes;
+        const bool notifyCondition = dataReadyEvent_ == nullptr;
+        const bool signalDataReady = dataReadyEvent_ != nullptr && queueWasEmpty;
         lock.unlock();
-        condition_.notify_one();
-        if (dataReadyEvent_) SetEvent(dataReadyEvent_);
+        if (notifyCondition) condition_.notify_one();
+        if (signalDataReady) SetEvent(dataReadyEvent_);
         return true;
     }
 
