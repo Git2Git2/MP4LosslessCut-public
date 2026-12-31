@@ -144,11 +144,12 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
 
         if (avformat_open_input(&format.value, utf8.c_str(), nullptr, nullptr) < 0)
             return;
-        if (stopping_.load() || avformat_find_stream_info(format.value, nullptr) < 0)
-            return;
         if (stopping_.load())
             return;
 
+        // MP4 track headers provide the codec parameters and time bases used
+        // by playback. Avoid scanning packets just to populate unused stream
+        // duration and frame-rate metadata.
         const int videoIndex = av_find_best_stream(format.value,
             AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
         if (videoIndex < 0)
@@ -159,6 +160,12 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
         AVStream* videoStream = format.value->streams[videoIndex];
         AVStream* audioStream = audioIndex >= 0
             ? format.value->streams[audioIndex] : nullptr;
+        if (!videoStream || !videoStream->codecpar ||
+            videoStream->time_base.num <= 0 || videoStream->time_base.den <= 0)
+            return;
+        if (audioStream && (!audioStream->codecpar ||
+            audioStream->time_base.num <= 0 || audioStream->time_base.den <= 0))
+            audioStream = nullptr;
 
         if (startSeconds > 0.0) {
             const int64_t target = static_cast<int64_t>(startSeconds * AV_TIME_BASE);
