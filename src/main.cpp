@@ -117,6 +117,8 @@ namespace
     double g_seekOriginalSeconds = 0.0;
     std::uint64_t g_seekPreviewSerial = 0;
     std::uint64_t g_seekPreviewDisplayedSerial = 0;
+    int g_lastSeekPreviewRequestedPosition = -1;
+    int g_lastTimelinePlayheadPixel = -1;
     PlaybackSession g_playbackSession;
     PlaybackStartGate g_playbackStartGate;
     bool g_playbackStarting = false;
@@ -270,7 +272,18 @@ namespace
             KillTimer(window, kUiTimerId);
     }
 
-    void UpdateTimelineUi(double seconds)
+    int TimelinePlayheadPixel(HWND control, double seconds)
+    {
+        RECT client{};
+        GetClientRect(control, &client);
+        const int left = client.left + 8;
+        const int right = client.right - 8;
+        const double ratio = g_durationSeconds > 0.0
+            ? (std::clamp)(seconds / g_durationSeconds, 0.0, 1.0) : 0.0;
+        return left + static_cast<int>(std::llround(ratio * (right - left)));
+    }
+
+    void UpdateTimelineUi(double seconds, bool suppressUnchangedPixel = false)
     {
         if (g_durationSeconds <= 0.0)
             return;
@@ -279,9 +292,10 @@ namespace
         SendMessageW(g_seekBar, TBM_SETPOS, FALSE,
             static_cast<LPARAM>(std::llround(
                 seconds / g_durationSeconds * kSeekRange)));
-        // The custom-painted playhead spans more than the native thumb's
-        // invalidation rectangle, so repaint the full timeline.
-        InvalidateRect(g_seekBar, nullptr, FALSE);
+        const int playheadPixel = TimelinePlayheadPixel(g_seekBar, seconds);
+        if (!suppressUnchangedPixel || playheadPixel != g_lastTimelinePlayheadPixel)
+            InvalidateRect(g_seekBar, nullptr, FALSE);
+        g_lastTimelinePlayheadPixel = playheadPixel;
         UpdateTimeLabel(seconds);
     }
     std::wstring FormatBoundaryTime(const BoundaryPoint& point)
@@ -361,11 +375,12 @@ namespace
         UpdateBoundaryUi();
     }
 
-    void CancelNavigation(HWND window = nullptr)
+    void CancelNavigation(HWND window = nullptr, bool preserveDisplayedFrame = true)
     {
         ++g_navigationGeneration;
         g_navigationWorker.CancelAndJoin();
-        g_videoRenderer.TrimD3D11ViewCache();
+        if (preserveDisplayedFrame)
+            g_videoRenderer.TrimD3D11ViewCache();
         g_navigationDisplayedFrame.reset();
         if (window) {
             MSG stale{};
@@ -389,8 +404,8 @@ namespace
     }
 
     void CancelPlaybackStartup(HWND window);
-    void StopSeekPreview(HWND window);
-    void StopNavigationRepeat(HWND window);
+    void StopSeekPreview(HWND window, bool preserveDisplayedFrame = true);
+    void StopNavigationRepeat(HWND window, bool preserveDisplayedFrame = true);
 
     void StartNavigation(HWND window, NavigationKind kind)
     {
@@ -754,7 +769,7 @@ namespace
         }
     }
 
-    void StopSeekPreview(HWND window)
+    void StopSeekPreview(HWND window, bool preserveDisplayedFrame)
     {
         KillTimer(window, kSeekPreviewTimerId);
         KillTimer(window, kSeekPreviewIdleTimerId);
@@ -767,9 +782,11 @@ namespace
             kSeekPreviewFrameMessage, PM_REMOVE))
             delete reinterpret_cast<SeekPreviewResult*>(stale.lParam);
         if (g_seekPreviewDisplayedFrame) {
-            g_videoRenderer.TrimD3D11ViewCache();
+            if (preserveDisplayedFrame)
+                g_videoRenderer.TrimD3D11ViewCache();
             g_seekPreviewDisplayedFrame.reset();
         }
+        g_lastSeekPreviewRequestedPosition = -1;
     }
 
     void CloseLoadedVideo(HWND window)
@@ -777,9 +794,9 @@ namespace
         if (!g_videoLoaded || g_isLoading || g_isSaving)
             return;
 
-        StopNavigationRepeat(window);
-        StopSeekPreview(window);
-        CancelNavigation(window);
+        StopNavigationRepeat(window, false);
+        StopSeekPreview(window, false);
+        CancelNavigation(window, false);
         CancelPlaybackStartup(window);
         g_playbackSession.Stop();
         DiscardQueuedPlaybackMessages(window);
@@ -852,16 +869,24 @@ namespace
         g_seekPreviewActive = true;
         g_seekPreviewSerial = 0;
         g_seekPreviewDisplayedSerial = 0;
+        g_lastSeekPreviewRequestedPosition = -1;
         SetTimer(window, kSeekPreviewTimerId, 80, nullptr);
         return true;
     }
 
-    void RequestSeekPreviewAtCurrentPosition(bool interruptActive = false)
+    void RequestSeekPreviewAtCurrentPosition(
+        bool interruptActive = false, bool timerRequest = false)
     {
         if (!g_seekPreviewActive || !g_seekBar || g_durationSeconds <= 0.0)
             return;
+        const int trackbarPosition = static_cast<int>(
+            SendMessageW(g_seekBar, TBM_GETPOS, 0, 0));
+        if (timerRequest && !interruptActive &&
+            trackbarPosition == g_lastSeekPreviewRequestedPosition)
+            return;
+        g_lastSeekPreviewRequestedPosition = trackbarPosition;
         g_seekPreviewRequestedSeconds = g_durationSeconds *
-            static_cast<double>(SendMessageW(g_seekBar, TBM_GETPOS, 0, 0)) / kSeekRange;
+            static_cast<double>(trackbarPosition) / kSeekRange;
         const std::uint64_t serial = ++g_seekPreviewSerial;
         g_seekPreviewWorker.Request(g_seekPreviewRequestedSeconds, serial, interruptActive);
         InvalidateRect(g_seekBar, nullptr, FALSE);
@@ -967,6 +992,8 @@ namespace
                 g_seekPreviewDisplayedFrame.reset();
         }
         if (!rendered) {
+            if (g_seekDragging && !g_seekPreviewPendingCommit)
+                g_lastSeekPreviewRequestedPosition = -1;
             WriteDiagnostic(L"Seek preview: renderer rejected decoded frame");
             SetStatusMessage(renderError.c_str());
             return;
@@ -1401,7 +1428,7 @@ namespace
             ? g_durationSeconds * static_cast<double>(
                 SendMessageW(control, TBM_GETPOS, 0, 0)) / kSeekRange
             : (std::clamp)(CurrentPlaybackPositionSeconds(), 0.0, g_durationSeconds);
-        const int playX = xAt(playbackSeconds);
+        const int playX = TimelinePlayheadPixel(control, playbackSeconds);
         fill(playX - 1, 1, playX + 2, client.bottom - 1, RGB(255, 255, 255));
         POINT head[3] = { { playX - 6, 1 }, { playX + 6, 1 }, { playX, 10 } };
         SetDCBrushColor(dc, RGB(255, 255, 255));
@@ -1412,14 +1439,15 @@ namespace
         SelectObject(dc, oldPen);
     }
 
-    void StopNavigationRepeat(HWND window)
+    void StopNavigationRepeat(HWND window, bool preserveDisplayedFrame)
     {
         KillTimer(window, kNavigationRepeatTimerId);
         g_repeatHeld = false;
         g_repeatButton = nullptr;
         if (!g_navigationActive) {
             g_navigationWorker.CancelAndJoin();
-            g_videoRenderer.TrimD3D11ViewCache();
+            if (preserveDisplayedFrame)
+                g_videoRenderer.TrimD3D11ViewCache();
             g_navigationDisplayedFrame.reset();
         }
     }
@@ -1638,6 +1666,7 @@ namespace
             return 0;
         }
         case WM_SIZE:
+            g_lastTimelinePlayheadPixel = -1;
             UpdateLayout(window);
             return 0;
         case WM_DROPFILES:
@@ -1681,6 +1710,8 @@ namespace
                     KillTimer(window, kSeekPreviewIdleTimerId);
                     SetTimer(window, kSeekPreviewTimerId, 80, nullptr);
                     const bool startPreview = !g_seekPreviewActive;
+                    if (!g_seekDragging)
+                        g_lastSeekPreviewRequestedPosition = -1;
                     g_seekDragging = true;
                     g_seekCommitHandled = false;
                     g_seekPreviewPendingCommit = false;
@@ -1739,7 +1770,7 @@ namespace
                 return 0;
             }
             if (wParam == kSeekPreviewTimerId && g_seekDragging && g_seekPreviewActive) {
-                RequestSeekPreviewAtCurrentPosition();
+                RequestSeekPreviewAtCurrentPosition(false, true);
                 return 0;
             }
             if (wParam == kSeekPreviewIdleTimerId) {
@@ -1756,7 +1787,7 @@ namespace
             }
             if (wParam == kUiTimerId && g_playbackActive && !g_playbackPaused &&
                 !g_seekDragging && !g_seekPreviewActive && g_durationSeconds > 0.0) {
-                UpdateTimelineUi(CurrentPlaybackPositionSeconds());
+                UpdateTimelineUi(CurrentPlaybackPositionSeconds(), true);
             }
             return 0;
         case WM_SYSCOMMAND:
@@ -1869,9 +1900,9 @@ namespace
         case WM_DESTROY: {
             DragAcceptFiles(window, FALSE);
             KillTimer(window, kUiTimerId);
-            StopSeekPreview(window);
-            StopNavigationRepeat(window);
-            CancelNavigation(window);
+            StopSeekPreview(window, false);
+            StopNavigationRepeat(window, false);
+            CancelNavigation(window, false);
             CancelPlaybackStartup(window);
             g_playbackSession.Stop();
         DiscardQueuedPlaybackMessages(window);
