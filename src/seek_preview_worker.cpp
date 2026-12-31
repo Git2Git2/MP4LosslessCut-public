@@ -221,13 +221,18 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
     interruptContext.stopping = &stopping_;
     interruptContext.cancelActive = &cancelActive_;
     if (format.Open(path, AVIOInterruptCB{ InterruptPreviewIo, &interruptContext }) < 0 ||
-        stopping_.load() || format.FindStreamInfo() < 0)
+        stopping_.load())
         return;
 
+    // Preview uses codec parameters and timestamps from the MP4 track header;
+    // it does not need the packet scan performed by FindStreamInfo().
     const int videoIndex = av_find_best_stream(
         format.Get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (videoIndex < 0) return;
     AVStream* stream = format.Get()->streams[videoIndex];
+    if (!stream || !stream->codecpar ||
+        stream->time_base.num <= 0 || stream->time_base.den <= 0)
+        return;
     for (unsigned int i = 0; i < format.Get()->nb_streams; ++i) {
         if (format.Get()->streams[i] && static_cast<int>(i) != videoIndex)
             format.Get()->streams[i]->discard = AVDISCARD_ALL;
