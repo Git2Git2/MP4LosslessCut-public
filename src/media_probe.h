@@ -2,7 +2,6 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
-#include <vector>
 #include <memory>
 
 struct AVFrame;
@@ -29,9 +28,6 @@ struct VideoFrame
     int timeBaseDen = 1;
     double seconds = 0.0;
     std::shared_ptr<AVFrame> decodedFrame;
-    std::vector<uint8_t> y;
-    std::vector<uint8_t> u;
-    std::vector<uint8_t> v;
 };
 
 // Non-owning view used only while the playback worker waits for UI presentation.

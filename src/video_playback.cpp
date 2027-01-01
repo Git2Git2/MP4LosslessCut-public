@@ -35,7 +35,7 @@ namespace
 
 VideoPlayback::~VideoPlayback() { Stop(); }
 
-bool VideoPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
+bool VideoPlayback::Start(PacketQueue* packets, const AVCodecParameters* parameters,
     AVRational timeBase, std::int64_t streamStartTimestamp,
     HWND notifyWindow, UINT frameMessage,
     const std::atomic<double>* audioClock,
@@ -137,7 +137,7 @@ const VideoFrameView* VideoPlayback::PendingFrameView()
     return waitingForFrame_ ? &currentFrameView_ : nullptr;
 }
 
-void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
+void VideoPlayback::Run(PacketQueue* packets, const AVCodecParameters* parameters,
     AVRational timeBase, std::int64_t streamStartTimestamp,
     double startSeconds, VideoRenderer* renderer)
 {

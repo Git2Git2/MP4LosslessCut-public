@@ -32,7 +32,7 @@ public:
     AudioPlayback(const AudioPlayback&) = delete;
     AudioPlayback& operator=(const AudioPlayback&) = delete;
 
-    bool Start(PacketQueue* packets, AVCodecParameters* parameters,
+    bool Start(PacketQueue* packets, const AVCodecParameters* parameters,
         AVRational timeBase, std::int64_t streamStartTimestamp,
         double startSeconds, PlaybackStartGate& startGate,
         VideoPlayback* videoPlayback, std::wstring& error);
@@ -44,7 +44,7 @@ public:
     const std::atomic_bool* ClockActiveSource() const { return &clockActive_; }
 
 private:
-    void Run(PacketQueue* packets, AVCodecParameters* parameters,
+    void Run(PacketQueue* packets, const AVCodecParameters* parameters,
         AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds);
     std::thread worker_;
     std::atomic_bool stopping_{ false };

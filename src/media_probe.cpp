@@ -390,23 +390,18 @@ bool ProbeMp4File(
         return false;
     }
 
-    result = avformat_find_stream_info(owner.context, nullptr);
-    if (result < 0)
-    {
-        error = cancelled.load()
-            ? L"読み込みはキャンセルされました。"
-            : L"MP4のストリーム情報を取得できません: " + AvErrorText(result);
-        return false;
-    }
-
     if (cancelled.load())
     {
         error = L"読み込みはキャンセルされました。";
         return false;
     }
 
-    durationSeconds = owner.context->duration > 0
-        ? static_cast<double>(owner.context->duration) / AV_TIME_BASE : 0.0;
+    if (owner.context->duration == AV_NOPTS_VALUE || owner.context->duration <= 0)
+    {
+        error = L"MP4の動画時間を取得できません。";
+        return false;
+    }
+    durationSeconds = static_cast<double>(owner.context->duration) / AV_TIME_BASE;
 
     AVStream* videoStream = nullptr;
     AVStream* audioStream = nullptr;

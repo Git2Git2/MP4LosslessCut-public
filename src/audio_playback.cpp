@@ -208,7 +208,7 @@ namespace
         void Consume(size_t bytes) noexcept
         {
             offset_ += bytes;
-            if (offset_ > 65536 || offset_ == size_)
+            if (offset_ == size_)
                 Compact();
         }
 
@@ -336,7 +336,7 @@ namespace
 
 AudioPlayback::~AudioPlayback() { Stop(); }
 
-bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
+bool AudioPlayback::Start(PacketQueue* packets, const AVCodecParameters* parameters,
     AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds,
     PlaybackStartGate& startGate, VideoPlayback* videoPlayback, std::wstring& error)
 {
@@ -418,7 +418,7 @@ void AudioPlayback::Stop()
     Join();
 }
 
-void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
+void AudioPlayback::Run(PacketQueue* packets, const AVCodecParameters* parameters,
     AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds)
 {
     struct StartupStatus

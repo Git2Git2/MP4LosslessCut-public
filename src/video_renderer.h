@@ -14,7 +14,6 @@ public:
     VideoRenderer& operator=(const VideoRenderer&) = delete;
 
     bool Initialize(HWND window, std::wstring& error);
-    bool SetFrame(const VideoFrame& frame, std::wstring& error);
     bool SetFrame(const VideoFrameView& frame, std::wstring& error);
     bool SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
         int width, int height, bool fullRange, bool bt709, std::wstring& error);

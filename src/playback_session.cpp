@@ -41,24 +41,12 @@ namespace
         ~FormatOwner() { if (value) avformat_close_input(&value); }
     };
 
-    struct CodecParametersOwner
-    {
-        AVCodecParameters* value = avcodec_parameters_alloc();
-        ~CodecParametersOwner() { avcodec_parameters_free(&value); }
-    };
-
     struct PacketOwner
     {
         AVPacket* value = av_packet_alloc();
         ~PacketOwner() { av_packet_free(&value); }
     };
 
-    bool CopyCodecParameters(AVCodecParameters* destination,
-        const AVCodecParameters* source)
-    {
-        return destination && source &&
-            avcodec_parameters_copy(destination, source) >= 0;
-    }
 }
 
 PlaybackSession::~PlaybackSession()
@@ -130,12 +118,12 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
         }
     } startup{ &startGate };
 
+    FormatOwner format;
     try {
         const std::string utf8 = ToUtf8Path(path);
         if (utf8.empty())
             return;
 
-        FormatOwner format;
         format.value = avformat_alloc_context();
         if (!format.value)
             return;
@@ -183,14 +171,6 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                     ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
         }
 
-        CodecParametersOwner videoParameters;
-        CodecParametersOwner audioParameters;
-        if (!CopyCodecParameters(videoParameters.value, videoStream->codecpar))
-            return;
-        if (audioStream &&
-            !CopyCodecParameters(audioParameters.value, audioStream->codecpar))
-            audioStream = nullptr;
-
         PacketOwner packet;
         if (!packet.value)
             return;
@@ -203,7 +183,7 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
 
             if (audioEnabled) {
                 std::wstring audioError;
-                if (!audio_.Start(&audioPackets_, audioParameters.value,
+                if (!audio_.Start(&audioPackets_, audioStream->codecpar,
                     audioStream->time_base,
                     audioStream->start_time != AV_NOPTS_VALUE ? audioStream->start_time : 0,
                     startSeconds, startGate, &video_, audioError)) {
@@ -217,7 +197,7 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
             }
 
             std::wstring videoError;
-            if (!video_.Start(&videoPackets_, videoParameters.value,
+            if (!video_.Start(&videoPackets_, videoStream->codecpar,
                 videoStream->time_base,
                 videoStream->start_time != AV_NOPTS_VALUE ? videoStream->start_time : 0,
                 notifyWindow, frameMessage, audio_.ClockSource(),

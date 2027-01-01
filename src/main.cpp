@@ -987,9 +987,7 @@ namespace
             if (rendered)
                 g_seekPreviewDisplayedFrame.reset();
         } else {
-            rendered = g_videoRenderer.SetFrame(owned->frame, renderError);
-            if (rendered)
-                g_seekPreviewDisplayedFrame.reset();
+            renderError = L"プレビュー映像フレームを保持できませんでした。";
         }
         if (!rendered) {
             if (g_seekDragging && !g_seekPreviewPendingCommit)
@@ -1188,7 +1186,7 @@ namespace
                 view.strides[2] = decoded->linesize[2];
                 rendered = g_videoRenderer.SetFrame(view, renderError);
             } else {
-                rendered = g_videoRenderer.SetFrame(result->firstFrame, renderError);
+                renderError = L"先頭映像フレームを保持できませんでした。";
             }
             if (!rendered) {
                 ResetMediaState(window);

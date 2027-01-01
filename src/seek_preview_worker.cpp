@@ -207,6 +207,8 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         codec->thread_type = FF_THREAD_SLICE;
         hardwareConfigured = ConfigureSharedD3D11Decoder(
             codec, decoder, renderer_, &hardwareState);
+        if (hardwareConfigured)
+            codec->thread_count = 1;
         decoderOpened = format.OpenDecoder() >= 0;
     }
     if (!decoderOpened && hardwareConfigured) {

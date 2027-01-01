@@ -171,11 +171,26 @@ struct VideoRenderer::Impl
     ComPtr<ID3D11ShaderResourceView> retainedNv12YView;
     ComPtr<ID3D11ShaderResourceView> retainedNv12UvView;
     bool nv12Frame = false;
+    float colorConstants[8]{};
+    bool colorConstantsValid = false;
     int frameWidth = 0;
     int frameHeight = 0;
     bool initialized = false;
     bool videoSupportEnabled = false;
     std::recursive_mutex d3dMutex;
+
+    void UpdateColorConstants(const float* values)
+    {
+        bool changed = !colorConstantsValid;
+        for (int i = 0; i < 8 && !changed; ++i)
+            changed = colorConstants[i] != values[i];
+        if (!changed)
+            return;
+        context->UpdateSubresource(colorBuffer.Get(), 0, nullptr, values, 0, 0);
+        for (int i = 0; i < 8; ++i)
+            colorConstants[i] = values[i];
+        colorConstantsValid = true;
+    }
 
     void ReleaseTarget()
     {
@@ -274,6 +289,7 @@ bool VideoRenderer::Initialize(HWND window, std::wstring& error)
         error = L"D3D11描画領域を作成できません。";
         return false;
     }
+    impl_->colorConstantsValid = false;
     impl_->initialized = true;
     RenderLocked();
     return true;
@@ -366,40 +382,9 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
         static_cast<float>(width) / textureDesc.Width,
         static_cast<float>(height) / textureDesc.Height, 0.0f, 0.0f
     };
-    impl_->context->UpdateSubresource(impl_->colorBuffer.Get(), 0, nullptr, constants, 0, 0);
+    impl_->UpdateColorConstants(constants);
     RenderLocked();
     return true;
-}
-
-bool VideoRenderer::SetFrame(const VideoFrame& frame, std::wstring& error)
-{
-    std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
-    if (!IsSupportedFrameSize(frame.width, frame.height)) {
-        error = L"映像フレームのデータが不正です。";
-        return false;
-    }
-    const size_t ySize = static_cast<size_t>(frame.width) * frame.height;
-    const size_t chromaSize =
-        static_cast<size_t>(frame.width / 2 + frame.width % 2) *
-        (frame.height / 2 + frame.height % 2);
-    if (frame.y.size() != ySize || frame.u.size() != chromaSize ||
-        frame.v.size() != chromaSize) {
-        error = L"映像フレームのデータが不正です。";
-        return false;
-    }
-
-    VideoFrameView view{};
-    view.width = frame.width;
-    view.height = frame.height;
-    view.fullRange = frame.fullRange;
-    view.bt709 = frame.bt709;
-    view.planes[0] = frame.y.data();
-    view.planes[1] = frame.u.data();
-    view.planes[2] = frame.v.data();
-    view.strides[0] = frame.width;
-    view.strides[1] = frame.width / 2 + frame.width % 2;
-    view.strides[2] = view.strides[1];
-    return SetFrameLocked(view, error);
 }
 
 bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
@@ -508,20 +493,22 @@ bool VideoRenderer::SetFrameLocked(const VideoFrameView& frame, std::wstring& er
         }
     }
 
-    impl_->nv12Frame = false;
-    impl_->activeNv12YView.Reset();
-    impl_->activeNv12UvView.Reset();
-    impl_->retainedNv12YView.Reset();
-    impl_->retainedNv12UvView.Reset();
-    impl_->retainedNv12Texture.Reset();
-    for (auto& entry : impl_->nv12ViewCache) {
-        entry.yView.Reset();
-        entry.uvView.Reset();
-        entry.texture.Reset();
-        entry.textureDesc = {};
-        entry.arraySlice = 0;
+    if (impl_->nv12Frame) {
+        impl_->activeNv12YView.Reset();
+        impl_->activeNv12UvView.Reset();
+        impl_->retainedNv12YView.Reset();
+        impl_->retainedNv12UvView.Reset();
+        impl_->retainedNv12Texture.Reset();
+        for (auto& entry : impl_->nv12ViewCache) {
+            entry.yView.Reset();
+            entry.uvView.Reset();
+            entry.texture.Reset();
+            entry.textureDesc = {};
+            entry.arraySlice = 0;
+        }
+        impl_->nextNv12CacheEntry = 0;
     }
-    impl_->nextNv12CacheEntry = 0;
+    impl_->nv12Frame = false;
     const float constants[8] = {
         frame.fullRange ? 1.0f : 0.0f, frame.bt709 ? 1.0f : 0.0f, 0.0f, 0.0f,
         1.0f, 1.0f, 0.0f, 0.0f
