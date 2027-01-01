@@ -15,7 +15,6 @@ extern "C"
 }
 
 #include <cstdint>
-#include <cstring>
 #include <cwchar>
 #include <string>
 
@@ -186,8 +185,7 @@ namespace
                 return false;
             }
             const int chromaWidth = (width + 1) / 2;
-            const int chromaHeight = (height + 1) / 2;
-            const std::int64_t framePts = frame.frame->best_effort_timestamp;
+                const std::int64_t framePts = frame.frame->best_effort_timestamp;
             outputFrame.width = width;
             outputFrame.height = height;
             outputFrame.timestampValid = framePts != AV_NOPTS_VALUE &&
@@ -244,33 +242,8 @@ namespace
                 return retainDecodedFrame();
             }
 
-            // Software NV12 is converted to the renderer's planar CPU format.
-            if (format != AV_PIX_FMT_NV12 || !frame.frame->data[0] ||
-                !frame.frame->data[1] || frame.frame->linesize[0] < width ||
-                frame.frame->linesize[1] < chromaWidth * 2) {
-                error = L"現在の映像表示が対応していない色形式です: " + pixelFormat;
-                return false;
-            }
-            outputFrame.y.resize(static_cast<size_t>(width) * height);
-            outputFrame.u.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
-            outputFrame.v.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
-            for (int row = 0; row < height; ++row)
-                std::memcpy(outputFrame.y.data() + static_cast<size_t>(row) * width,
-                    frame.frame->data[0] + static_cast<ptrdiff_t>(row) *
-                        frame.frame->linesize[0], width);
-            for (int row = 0; row < chromaHeight; ++row) {
-                const auto* sourceUv = frame.frame->data[1] +
-                    static_cast<ptrdiff_t>(row) * frame.frame->linesize[1];
-                auto* destinationU = outputFrame.u.data() +
-                    static_cast<size_t>(row) * chromaWidth;
-                auto* destinationV = outputFrame.v.data() +
-                    static_cast<size_t>(row) * chromaWidth;
-                for (int column = 0; column < chromaWidth; ++column) {
-                    destinationU[column] = sourceUv[column * 2];
-                    destinationV[column] = sourceUv[column * 2 + 1];
-                }
-            }
-            return true;
+            error = L"現在の映像表示が対応していない色形式です: " + pixelFormat;
+            return false;
         };
 
         const auto receiveAvailable = [&]() -> int
