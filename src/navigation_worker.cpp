@@ -324,13 +324,8 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
         int code = 0;
         if (!format.Get()) {
             code = format.Open(path, AVIOInterruptCB{ InterruptAvio, &cancelled_ });
-            if (code < 0) {
+            if (code < 0)
                 fail(L"フレーム移動用に動画を開けません: " + AvError(code));
-            } else if ((code = format.FindStreamInfo()) < 0) {
-                fail(L"動画情報を読み取れません: " + AvError(code));
-            } else {
-                sessionReady_.store(true);
-            }
         }
         if (!result->error.empty()) {
             // Opening or probing failed; discard this session after the request.
@@ -343,6 +338,16 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                 fail(L"映像ストリームが見つかりません。");
             } else {
                 AVStream* stream = format.Get()->streams[videoIndex];
+                if (!stream || !stream->codecpar ||
+                    stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
+                    stream->time_base.num <= 0 || stream->time_base.den <= 0) {
+                    fail(L"映像ストリームの基本情報が不正です。");
+                } else {
+                    sessionReady_.store(true);
+                }
+                if (!result->error.empty()) {
+                    // The MP4 header did not provide the minimum navigation metadata.
+                } else {
                 for (unsigned int i = 0; i < format.Get()->nb_streams; ++i) {
                     if (format.Get()->streams[i] && static_cast<int>(i) != videoIndex)
                         format.Get()->streams[i]->discard = AVDISCARD_ALL;
@@ -558,6 +563,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                             }
                         }
                     }
+                }
             }
         }
     }
