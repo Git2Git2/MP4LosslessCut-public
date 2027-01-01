@@ -18,7 +18,6 @@ extern "C" {
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
-#include <cstring>
 #include <cmath>
 #include <new>
 #include <limits>
@@ -42,58 +41,6 @@ namespace
         return 0;
     }
 
-    bool CopyPreviewFrame(const AVFrame* source, VideoFrame& output)
-    {
-        if (!source) return false;
-        const auto format = static_cast<AVPixelFormat>(source->format);
-        const bool planar420 = format == AV_PIX_FMT_YUV420P ||
-            format == AV_PIX_FMT_YUVJ420P;
-        const bool semiPlanar420 = format == AV_PIX_FMT_NV12;
-        if (!planar420 && !semiPlanar420)
-            return false;
-        const int width = source->width;
-        const int height = source->height;
-        if (!IsSupportedFrameSize(width, height) || !source->data[0] ||
-            !source->data[1] || (planar420 && !source->data[2]))
-            return false;
-        const int chromaWidth = (width + 1) / 2;
-        const int chromaHeight = (height + 1) / 2;
-        if (source->linesize[0] < width ||
-            source->linesize[1] < (semiPlanar420 ? chromaWidth * 2 : chromaWidth) ||
-            (planar420 && source->linesize[2] < chromaWidth))
-            return false;
-
-        output.width = width;
-        output.height = height;
-        output.fullRange = format == AV_PIX_FMT_YUVJ420P ||
-            source->color_range == AVCOL_RANGE_JPEG;
-        output.bt709 = source->colorspace == AVCOL_SPC_BT709 ||
-            (source->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
-        output.y.resize(static_cast<size_t>(width) * height);
-        output.u.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
-        output.v.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
-        for (int row = 0; row < height; ++row)
-            std::memcpy(output.y.data() + static_cast<size_t>(row) * width,
-                source->data[0] + static_cast<ptrdiff_t>(row) * source->linesize[0], width);
-        for (int row = 0; row < chromaHeight; ++row) {
-            const auto* sourceU = source->data[1] +
-                static_cast<ptrdiff_t>(row) * source->linesize[1];
-            auto* destinationU = output.u.data() + static_cast<size_t>(row) * chromaWidth;
-            auto* destinationV = output.v.data() + static_cast<size_t>(row) * chromaWidth;
-            if (semiPlanar420) {
-                for (int column = 0; column < chromaWidth; ++column) {
-                    destinationU[column] = sourceU[column * 2];
-                    destinationV[column] = sourceU[column * 2 + 1];
-                }
-            } else {
-                std::memcpy(destinationU, sourceU, chromaWidth);
-                std::memcpy(destinationV, source->data[2] +
-                    static_cast<ptrdiff_t>(row) * source->linesize[2], chromaWidth);
-            }
-        }
-        return true;
-    }
-
     void PostPreviewFailure(HWND window, UINT message, std::uint64_t serial,
         bool workerFailed = false) noexcept
     {
@@ -107,10 +54,6 @@ namespace
             delete result;
     }
 
-    bool CopyPreviewFrameFallback(const AVFrame* source, VideoFrame& output)
-    {
-        return CopyPreviewFrame(source, output);
-    }
 }
 
 SeekPreviewWorker::~SeekPreviewWorker() { Stop(); }
@@ -372,7 +315,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
                     selectedFrame->colorspace == AVCOL_SPC_BT709 ||
                     (selectedFrame->colorspace == AVCOL_SPC_UNSPECIFIED &&
                         selectedFrame->height >= 720);
-            } else if (!CopyPreviewFrame(selectedFrame, result->frame)) {
+            } else {
                 return false;
             }
             result->serial = serial;
