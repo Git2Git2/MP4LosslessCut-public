@@ -175,6 +175,7 @@ void VideoPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
             codec->pkt_timebase = timeBase;
             const bool hardwareConfigured = ConfigureSharedD3D11Decoder(
                 codec, decoder, renderer, &hardwareState);
+            if (hardwareConfigured) codec->thread_count = 1;
             if (hardwareConfigured && avcodec_open2(codec, decoder, nullptr) >= 0)
                 codecOpened = true;
             if (!codecOpened)
