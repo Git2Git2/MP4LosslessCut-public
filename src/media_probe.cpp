@@ -15,6 +15,7 @@ extern "C"
 }
 
 #include <cstdint>
+#include <cmath>
 #include <cwchar>
 #include <string>
 
@@ -396,13 +397,6 @@ bool ProbeMp4File(
         return false;
     }
 
-    if (owner.context->duration == AV_NOPTS_VALUE || owner.context->duration <= 0)
-    {
-        error = L"MP4の動画時間を取得できません。";
-        return false;
-    }
-    durationSeconds = static_cast<double>(owner.context->duration) / AV_TIME_BASE;
-
     AVStream* videoStream = nullptr;
     AVStream* audioStream = nullptr;
     unsigned int videoCount = 0;
@@ -429,6 +423,33 @@ bool ProbeMp4File(
     if (videoCount != 1 || !videoStream)
     {
         error = L"映像トラックが1本ではないため、このファイルは扱えません。";
+        return false;
+    }
+
+    // Prefer the container duration. Some MP4 files expose only the video
+    // track duration immediately after avformat_open_input().
+    if (owner.context->duration > 0 &&
+        owner.context->duration != AV_NOPTS_VALUE) {
+        durationSeconds =
+            static_cast<double>(owner.context->duration) / AV_TIME_BASE;
+    } else if (videoStream->duration > 0 &&
+        videoStream->duration != AV_NOPTS_VALUE &&
+        videoStream->time_base.num > 0 &&
+        videoStream->time_base.den > 0) {
+        const std::int64_t durationUs = av_rescale_q(
+            videoStream->duration, videoStream->time_base, AV_TIME_BASE_Q);
+        if (durationUs <= 0 || durationUs == INT64_MAX) {
+            error = L"MP4の動画時間を取得できません。";
+            return false;
+        }
+        durationSeconds = static_cast<double>(durationUs) / AV_TIME_BASE;
+    } else {
+        error = L"MP4の動画時間を取得できません。";
+        return false;
+    }
+
+    if (!(durationSeconds > 0.0) || !std::isfinite(durationSeconds)) {
+        error = L"MP4の動画時間を取得できません。";
         return false;
     }
 
