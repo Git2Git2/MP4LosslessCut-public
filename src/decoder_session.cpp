@@ -48,11 +48,6 @@ int DecoderSession::Open(const std::wstring& path, AVIOInterruptCB interrupt)
     return result;
 }
 
-int DecoderSession::FindStreamInfo()
-{
-    return format_ ? avformat_find_stream_info(format_, nullptr) : AVERROR(EINVAL);
-}
-
 int DecoderSession::PrepareDecoder(AVStream* stream, const AVCodec* decoder)
 {
     avcodec_free_context(&codec_);
