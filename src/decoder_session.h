@@ -19,7 +19,6 @@ public:
     DecoderSession& operator=(const DecoderSession&) = delete;
 
     int Open(const std::wstring& path, AVIOInterruptCB interrupt);
-    int FindStreamInfo();
     int PrepareDecoder(AVStream* stream, const AVCodec* decoder);
     int OpenDecoder();
     int SeekFrame(int streamIndex, std::int64_t timestamp, int flags);
