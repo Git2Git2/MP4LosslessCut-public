@@ -513,7 +513,7 @@ bool VideoRenderer::SetFrameLocked(const VideoFrameView& frame, std::wstring& er
         frame.fullRange ? 1.0f : 0.0f, frame.bt709 ? 1.0f : 0.0f, 0.0f, 0.0f,
         1.0f, 1.0f, 0.0f, 0.0f
     };
-    impl_->context->UpdateSubresource(impl_->colorBuffer.Get(), 0, nullptr, constants, 0, 0);
+    impl_->UpdateColorConstants(constants);
     RenderLocked();
     return true;
 }
