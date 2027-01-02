@@ -38,7 +38,6 @@ struct VideoFrameView
     int height = 0;
     bool fullRange = false;
     bool bt709 = false;
-    bool d3d11 = false;
     void* d3d11Texture = nullptr;
     std::uint32_t d3d11ArraySlice = 0;
     bool timestampValid = false;
@@ -46,8 +45,6 @@ struct VideoFrameView
     int timeBaseNum = 0;
     int timeBaseDen = 1;
     double seconds = 0.0;
-    const uint8_t* planes[3]{};
-    int strides[3]{};
 };
 
 bool ProbeMp4File(
