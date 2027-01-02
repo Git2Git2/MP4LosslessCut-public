@@ -230,6 +230,8 @@ void VideoPlayback::Run(PacketQueue* packets, const AVCodecParameters* parameter
 
         if (!IsValidSharedD3D11Frame(decoded))
             return false;
+        const int width = decoded->width;
+        const int height = decoded->height;
 
         VideoFrameView& output = currentFrameView_;
         output.width = width;
