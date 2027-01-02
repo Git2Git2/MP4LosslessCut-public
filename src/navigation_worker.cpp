@@ -367,14 +367,7 @@ std::unique_ptr<NavigationResult> NavigationWorker::ProcessRequest(Request reque
                     navigationCodec->thread_count = 1;
                     const bool configuredHardware = ConfigureSharedD3D11Decoder(
                         navigationCodec, decoder, renderer_, &hardwareState_);
-                    decoderReady = format.OpenDecoder() >= 0;
-                    if (!decoderReady && configuredHardware) {
-                        hardwareState_ = SharedD3D11DecoderState{};
-                        if (format.PrepareDecoder(stream, decoder) >= 0) {
-                            format.GetDecoder()->thread_count = 1;
-                            decoderReady = format.OpenDecoder() >= 0;
-                        }
-                    }
+                    decoderReady = configuredHardware && format.OpenDecoder() >= 0;
                 }
                 if (result->error.empty() && (!packet || !frame ||
                     ((kind == NavigationKind::LastFrame || previousDirection) &&
