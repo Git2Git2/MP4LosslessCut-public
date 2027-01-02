@@ -234,7 +234,6 @@ void VideoPlayback::Run(PacketQueue* packets, const AVCodecParameters* parameter
         VideoFrameView& output = currentFrameView_;
         output.width = width;
         output.height = height;
-        output.d3d11 = true;
         output.d3d11Texture = decoded->data[0];
         output.d3d11ArraySlice = static_cast<std::uint32_t>(
             reinterpret_cast<std::uintptr_t>(decoded->data[1]));
