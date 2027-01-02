@@ -48,8 +48,6 @@ namespace
     bool HoldDecodedFrame(const AVFrame* source, VideoFrame& metadata,
         std::shared_ptr<AVFrame>& held)
     {
-        if (!source || !IsSupportedFrameSize(source->width, source->height))
-            return false;
         if (!IsValidSharedD3D11Frame(source))
             return false;
         AVFrame* copy = av_frame_alloc();
