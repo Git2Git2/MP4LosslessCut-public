@@ -199,28 +199,11 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
         }
     } avFrameCleanup{ packet, frame, lastFrame };
     bool decoderOpened = false;
-    bool hardwareConfigured = false;
     if (format.PrepareDecoder(stream, decoder) >= 0) {
         AVCodecContext* codec = format.GetDecoder();
-        // Avoid frame-thread pipeline latency when decoding a seek preview.
-        codec->thread_count = 2;
-        codec->thread_type = FF_THREAD_SLICE;
-        hardwareConfigured = ConfigureSharedD3D11Decoder(
-            codec, decoder, renderer_, &hardwareState);
-        if (hardwareConfigured)
-            codec->thread_count = 1;
-        decoderOpened = format.OpenDecoder() >= 0;
-    }
-    if (!decoderOpened && hardwareConfigured) {
-        // If shared D3D11 initialization fails, retry with the software decoder.
-        hardwareState.enabled = false;
-        hardwareState.pixelFormat = AV_PIX_FMT_NONE;
-        if (format.PrepareDecoder(stream, decoder) >= 0) {
-            AVCodecContext* codec = format.GetDecoder();
-            codec->thread_count = 2;
-            codec->thread_type = FF_THREAD_SLICE;
+        codec->thread_count = 1;
+        if (ConfigureSharedD3D11Decoder(codec, decoder, renderer_, &hardwareState))
             decoderOpened = format.OpenDecoder() >= 0;
-        }
     }
     if (!decoderOpened || !packet || !frame || !lastFrame)
         return;
@@ -268,58 +251,24 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
             auto result = std::unique_ptr<SeekPreviewResult>(
                 new (std::nothrow) SeekPreviewResult());
             if (!result) return false;
-            const auto* hwFrames = selectedFrame && selectedFrame->hw_frames_ctx
-                ? reinterpret_cast<const AVHWFramesContext*>(
-                    selectedFrame->hw_frames_ctx->data) : nullptr;
             const bool gpuFrame = hardwareState.enabled &&
                 selectedFrame && selectedFrame->format == hardwareState.pixelFormat &&
-                selectedFrame->format == AV_PIX_FMT_D3D11 &&
-                selectedFrame->data[0] && hwFrames &&
-                hwFrames->sw_format == AV_PIX_FMT_NV12 &&
-                IsSupportedFrameSize(selectedFrame->width, selectedFrame->height) &&
-                !(selectedFrame->width & 1) && !(selectedFrame->height & 1);
-            if (gpuFrame) {
-                AVFrame* held = av_frame_alloc();
-                if (!held || av_frame_ref(held, selectedFrame) < 0) {
-                    av_frame_free(&held);
-                    return false;
-                }
-                result->gpuFrame = std::shared_ptr<AVFrame>(held,
-                    [](AVFrame* value) { av_frame_free(&value); });
-                result->frame.width = selectedFrame->width;
-                result->frame.height = selectedFrame->height;
-                result->frame.fullRange = selectedFrame->color_range == AVCOL_RANGE_JPEG;
-                result->frame.bt709 = selectedFrame->colorspace == AVCOL_SPC_BT709 ||
-                    (selectedFrame->colorspace == AVCOL_SPC_UNSPECIFIED &&
-                        selectedFrame->height >= 720);
-            } else if (selectedFrame &&
-                (selectedFrame->format == AV_PIX_FMT_YUV420P ||
-                    selectedFrame->format == AV_PIX_FMT_YUVJ420P) &&
-                IsSupportedFrameSize(selectedFrame->width, selectedFrame->height) &&
-                selectedFrame->data[0] && selectedFrame->data[1] &&
-                selectedFrame->data[2] &&
-                selectedFrame->linesize[0] >= selectedFrame->width &&
-                selectedFrame->linesize[1] >= (selectedFrame->width + 1) / 2 &&
-                selectedFrame->linesize[2] >= (selectedFrame->width + 1) / 2) {
-                AVFrame* held = av_frame_alloc();
-                if (!held || av_frame_ref(held, selectedFrame) < 0) {
-                    av_frame_free(&held);
-                    return false;
-                }
-                result->cpuFrame = std::shared_ptr<AVFrame>(held,
-                    [](AVFrame* value) { av_frame_free(&value); });
-                result->frame.width = selectedFrame->width;
-                result->frame.height = selectedFrame->height;
-                result->frame.fullRange =
-                    selectedFrame->format == AV_PIX_FMT_YUVJ420P ||
-                    selectedFrame->color_range == AVCOL_RANGE_JPEG;
-                result->frame.bt709 =
-                    selectedFrame->colorspace == AVCOL_SPC_BT709 ||
-                    (selectedFrame->colorspace == AVCOL_SPC_UNSPECIFIED &&
-                        selectedFrame->height >= 720);
-            } else {
+                IsValidSharedD3D11Frame(selectedFrame);
+            if (!gpuFrame)
+                return false;
+            AVFrame* held = av_frame_alloc();
+            if (!held || av_frame_ref(held, selectedFrame) < 0) {
+                av_frame_free(&held);
                 return false;
             }
+            result->gpuFrame = std::shared_ptr<AVFrame>(held,
+                [](AVFrame* value) { av_frame_free(&value); });
+            result->frame.width = selectedFrame->width;
+            result->frame.height = selectedFrame->height;
+            result->frame.fullRange = selectedFrame->color_range == AVCOL_RANGE_JPEG;
+            result->frame.bt709 = selectedFrame->colorspace == AVCOL_SPC_BT709 ||
+                (selectedFrame->colorspace == AVCOL_SPC_UNSPECIFIED &&
+                    selectedFrame->height >= 720);
             result->serial = serial;
             result->seconds = static_cast<double>(selectedUs) / AV_TIME_BASE;
             result->frame.pts = selectedFrame->best_effort_timestamp;
@@ -331,7 +280,7 @@ void SeekPreviewWorker::RunImpl(std::wstring path)
                 return true;
             SeekPreviewResult* raw = result.release();
             const bool awaitingPresentation =
-                static_cast<bool>(raw->gpuFrame) || static_cast<bool>(raw->cpuFrame);
+                static_cast<bool>(raw->gpuFrame);
             if (awaitingPresentation) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 waitingForPresentation_ = true;
