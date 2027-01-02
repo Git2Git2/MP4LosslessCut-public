@@ -159,7 +159,6 @@ namespace
             const char* name = av_get_pix_fmt_name(
                 static_cast<AVPixelFormat>(frame.frame->format));
             pixelFormat = WidenAscii(name ? name : "unknown");
-            const AVPixelFormat format = static_cast<AVPixelFormat>(frame.frame->format);
             const int width = frame.frame->width;
             const int height = frame.frame->height;
             if (!IsSupportedFrameSize(width, height))
