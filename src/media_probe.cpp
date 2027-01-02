@@ -143,29 +143,11 @@ namespace
         codec.context->thread_count = 1;
         const bool hardwareConfigured = ConfigureSharedD3D11Decoder(
             codec.context, decoder, renderer, &hardwareState);
-        result = avcodec_open2(codec.context, decoder, nullptr);
-        if (result < 0 && hardwareConfigured)
-        {
-            // Hardware is optional: recreate a clean software decoder on failure.
-            avcodec_free_context(&codec.context);
-            codec.context = avcodec_alloc_context3(decoder);
-            if (!codec.context)
-            {
-                error = L"映像デコード用メモリを確保できません。";
-                return false;
-            }
-            result = avcodec_parameters_to_context(codec.context, stream->codecpar);
-            if (result < 0)
-            {
-                error = L"映像デコーダーの初期化に失敗しました: " + AvErrorText(result);
-                return false;
-            }
-            codec.context->pkt_timebase = stream->time_base;
-            codec.context->thread_count = 1;
-            hardwareState.enabled = false;
-            hardwareState.pixelFormat = AV_PIX_FMT_NONE;
-            result = avcodec_open2(codec.context, decoder, nullptr);
+        if (!hardwareConfigured) {
+            error = L"D3D11ハードウェアデコードを初期化できません。";
+            return false;
         }
+        result = avcodec_open2(codec.context, decoder, nullptr);
         if (result < 0)
         {
             error = L"映像デコーダーを開始できません: " + AvErrorText(result);
@@ -185,8 +167,7 @@ namespace
                 error = L"映像フレームの寸法が不正です。";
                 return false;
             }
-            const int chromaWidth = (width + 1) / 2;
-                const std::int64_t framePts = frame.frame->best_effort_timestamp;
+            const std::int64_t framePts = frame.frame->best_effort_timestamp;
             outputFrame.width = width;
             outputFrame.height = height;
             outputFrame.timestampValid = framePts != AV_NOPTS_VALUE &&
@@ -200,7 +181,7 @@ namespace
                 outputFrame.seconds = static_cast<double>(framePts - origin) *
                     av_q2d(stream->time_base);
             }
-            outputFrame.fullRange = format == AV_PIX_FMT_YUVJ420P ||
+            outputFrame.fullRange =
                 frame.frame->color_range == AVCOL_RANGE_JPEG;
             outputFrame.bt709 = frame.frame->colorspace == AVCOL_SPC_BT709 ||
                 (frame.frame->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
@@ -217,29 +198,7 @@ namespace
                 return true;
             };
 
-            if (format == AV_PIX_FMT_D3D11) {
-                const auto* frames = frame.frame->hw_frames_ctx
-                    ? reinterpret_cast<const AVHWFramesContext*>(
-                        frame.frame->hw_frames_ctx->data) : nullptr;
-                if (!hardwareState.enabled || !frame.frame->data[0] || !frames ||
-                    frames->sw_format != AV_PIX_FMT_NV12 ||
-                    !IsSupportedFrameSize(width, height) ||
-                    (width & 1) || (height & 1)) {
-                    error = L"D3D11映像フレームの形式が対応していません。";
-                    return false;
-                }
-                return retainDecodedFrame();
-            }
-
-            if (format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) {
-                if (!frame.frame->data[0] || !frame.frame->data[1] ||
-                    !frame.frame->data[2] ||
-                    frame.frame->linesize[0] < width ||
-                    frame.frame->linesize[1] < chromaWidth ||
-                    frame.frame->linesize[2] < chromaWidth) {
-                    error = L"映像フレームの行データが不正です。";
-                    return false;
-                }
+            if (IsValidSharedD3D11Frame(frame.frame.get())) {
                 return retainDecodedFrame();
             }
 
