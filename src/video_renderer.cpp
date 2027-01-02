@@ -320,7 +320,6 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
     impl_->retainedNv12YView.Reset();
     impl_->retainedNv12UvView.Reset();
     impl_->retainedNv12Texture.Reset();
-    impl_->nv12Frame = true;
     impl_->frameWidth = width;
     impl_->frameHeight = height;
     const float constants[4] = {
