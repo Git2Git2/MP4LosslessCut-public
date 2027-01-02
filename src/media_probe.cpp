@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include "media_probe.h"
+#include "d3d11_decoder.h"
 
 extern "C"
 {
@@ -10,10 +11,11 @@ extern "C"
 #include <libavutil/error.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/hwcontext.h>
 }
 
 #include <cstdint>
-#include <cstring>
+#include <cmath>
 #include <cwchar>
 #include <string>
 
@@ -108,6 +110,7 @@ namespace
         const std::atomic_bool& cancelled,
         std::wstring& pixelFormat,
         std::wstring& error,
+        VideoRenderer* renderer,
         VideoFrame& outputFrame)
     {
         const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
@@ -117,6 +120,7 @@ namespace
             return false;
         }
 
+        SharedD3D11DecoderState hardwareState;
         CodecOwner codec;
         codec.context = avcodec_alloc_context3(decoder);
         PacketOwner packet;
@@ -137,6 +141,12 @@ namespace
         // This decoder is used only to obtain the first display frame.
         // Avoid FFmpeg's automatic worker-thread allocation for this short task.
         codec.context->thread_count = 1;
+        const bool hardwareConfigured = ConfigureSharedD3D11Decoder(
+            codec.context, decoder, renderer, &hardwareState);
+        if (!hardwareConfigured) {
+            error = L"D3D11ハードウェアデコードを初期化できません。";
+            return false;
+        }
         result = avcodec_open2(codec.context, decoder, nullptr);
         if (result < 0)
         {
@@ -149,12 +159,6 @@ namespace
             const char* name = av_get_pix_fmt_name(
                 static_cast<AVPixelFormat>(frame.frame->format));
             pixelFormat = WidenAscii(name ? name : "unknown");
-            const AVPixelFormat format = static_cast<AVPixelFormat>(frame.frame->format);
-            if (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P)
-            {
-                error = L"現在の映像表示が対応していない色形式です: " + pixelFormat;
-                return false;
-            }
             const int width = frame.frame->width;
             const int height = frame.frame->height;
             if (!IsSupportedFrameSize(width, height))
@@ -162,46 +166,43 @@ namespace
                 error = L"映像フレームの寸法が不正です。";
                 return false;
             }
-            const int chromaWidth = (width + 1) / 2;
-            const int chromaHeight = (height + 1) / 2;
-            if (!frame.frame->data[0] || !frame.frame->data[1] ||
-                !frame.frame->data[2] ||
-                frame.frame->linesize[0] < width ||
-                frame.frame->linesize[1] < chromaWidth ||
-                frame.frame->linesize[2] < chromaWidth)
-            {
-                error = L"映像フレームの行データが不正です。";
-                return false;
-            }
+            const std::int64_t framePts = frame.frame->best_effort_timestamp;
             outputFrame.width = width;
             outputFrame.height = height;
-            const std::int64_t framePts = frame.frame->best_effort_timestamp;
-            outputFrame.timestampValid = framePts != AV_NOPTS_VALUE && stream->time_base.num > 0 && stream->time_base.den > 0;
+            outputFrame.timestampValid = framePts != AV_NOPTS_VALUE &&
+                stream->time_base.num > 0 && stream->time_base.den > 0;
             if (outputFrame.timestampValid) {
-                const std::int64_t origin = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
+                const std::int64_t origin = stream->start_time != AV_NOPTS_VALUE
+                    ? stream->start_time : 0;
                 outputFrame.pts = framePts;
                 outputFrame.timeBaseNum = stream->time_base.num;
                 outputFrame.timeBaseDen = stream->time_base.den;
-                outputFrame.seconds = static_cast<double>(framePts - origin) * av_q2d(stream->time_base);
+                outputFrame.seconds = static_cast<double>(framePts - origin) *
+                    av_q2d(stream->time_base);
             }
-            outputFrame.fullRange = format == AV_PIX_FMT_YUVJ420P ||
+            outputFrame.fullRange =
                 frame.frame->color_range == AVCOL_RANGE_JPEG;
             outputFrame.bt709 = frame.frame->colorspace == AVCOL_SPC_BT709 ||
                 (frame.frame->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
-            outputFrame.y.resize(static_cast<size_t>(width) * height);
-            outputFrame.u.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
-            outputFrame.v.resize(static_cast<size_t>(chromaWidth) * chromaHeight);
-            for (int row = 0; row < height; ++row)
-                std::memcpy(outputFrame.y.data() + static_cast<size_t>(row) * width,
-                    frame.frame->data[0] + static_cast<ptrdiff_t>(row) * frame.frame->linesize[0], width);
-            for (int row = 0; row < chromaHeight; ++row)
-            {
-                std::memcpy(outputFrame.u.data() + static_cast<size_t>(row) * chromaWidth,
-                    frame.frame->data[1] + static_cast<ptrdiff_t>(row) * frame.frame->linesize[1], chromaWidth);
-                std::memcpy(outputFrame.v.data() + static_cast<size_t>(row) * chromaWidth,
-                    frame.frame->data[2] + static_cast<ptrdiff_t>(row) * frame.frame->linesize[2], chromaWidth);
+
+            const auto retainDecodedFrame = [&]() -> bool {
+                AVFrame* retained = av_frame_alloc();
+                if (!retained || av_frame_ref(retained, frame.frame) < 0) {
+                    av_frame_free(&retained);
+                    error = L"先頭フレームを保持できません。";
+                    return false;
+                }
+                outputFrame.decodedFrame = std::shared_ptr<AVFrame>(
+                    retained, [](AVFrame* value) { av_frame_free(&value); });
+                return true;
+            };
+
+            if (IsValidSharedD3D11Frame(frame.frame)) {
+                return retainDecodedFrame();
             }
-            return true;
+
+            error = L"現在の映像表示が対応していない色形式です: " + pixelFormat;
+            return false;
         };
 
         const auto receiveAvailable = [&]() -> int
@@ -307,6 +308,7 @@ bool ProbeMp4File(
     const std::wstring& path,
     const std::atomic_bool& cancelled,
     std::wstring& error,
+    VideoRenderer* renderer,
     VideoFrame& firstFrame,
     double& durationSeconds)
 {
@@ -347,23 +349,11 @@ bool ProbeMp4File(
         return false;
     }
 
-    result = avformat_find_stream_info(owner.context, nullptr);
-    if (result < 0)
-    {
-        error = cancelled.load()
-            ? L"読み込みはキャンセルされました。"
-            : L"MP4のストリーム情報を取得できません: " + AvErrorText(result);
-        return false;
-    }
-
     if (cancelled.load())
     {
         error = L"読み込みはキャンセルされました。";
         return false;
     }
-
-    durationSeconds = owner.context->duration > 0
-        ? static_cast<double>(owner.context->duration) / AV_TIME_BASE : 0.0;
 
     AVStream* videoStream = nullptr;
     AVStream* audioStream = nullptr;
@@ -391,6 +381,33 @@ bool ProbeMp4File(
     if (videoCount != 1 || !videoStream)
     {
         error = L"映像トラックが1本ではないため、このファイルは扱えません。";
+        return false;
+    }
+
+    // Prefer the container duration. Some MP4 files expose only the video
+    // track duration immediately after avformat_open_input().
+    if (owner.context->duration > 0 &&
+        owner.context->duration != AV_NOPTS_VALUE) {
+        durationSeconds =
+            static_cast<double>(owner.context->duration) / AV_TIME_BASE;
+    } else if (videoStream->duration > 0 &&
+        videoStream->duration != AV_NOPTS_VALUE &&
+        videoStream->time_base.num > 0 &&
+        videoStream->time_base.den > 0) {
+        const std::int64_t durationUs = av_rescale_q(
+            videoStream->duration, videoStream->time_base, AV_TIME_BASE_Q);
+        if (durationUs <= 0 || durationUs == INT64_MAX) {
+            error = L"MP4の動画時間を取得できません。";
+            return false;
+        }
+        durationSeconds = static_cast<double>(durationUs) / AV_TIME_BASE;
+    } else {
+        error = L"MP4の動画時間を取得できません。";
+        return false;
+    }
+
+    if (!(durationSeconds > 0.0) || !std::isfinite(durationSeconds)) {
+        error = L"MP4の動画時間を取得できません。";
         return false;
     }
 
@@ -430,11 +447,6 @@ bool ProbeMp4File(
             return false;
         }
 
-        if (!avcodec_find_decoder(audio->codec_id))
-        {
-            error = L"音声デコーダーが利用できません。";
-            return false;
-        }
     }
 
     for (unsigned int i = 0; i < owner.context->nb_streams; ++i) {
@@ -444,7 +456,7 @@ bool ProbeMp4File(
 
     std::wstring pixelFormat;
     if (!DecodeFirstVideoFrame(
-            owner.context, videoStream, cancelled, pixelFormat, error, firstFrame))
+            owner.context, videoStream, cancelled, pixelFormat, error, renderer, firstFrame))
         return false;
 
     return true;

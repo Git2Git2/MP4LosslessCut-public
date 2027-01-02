@@ -354,12 +354,6 @@ bool ValidateExportedMp4(const std::string& path,
         else error = L"保存したMP4を再オープンできません: " + AvError(code);
         return false;
     }
-    code = avformat_find_stream_info(verified.context, nullptr);
-    if (code < 0) {
-        if (cancelled.load()) error = L"保存後検証はキャンセルされました。";
-        else error = L"保存したMP4のストリーム情報を再取得できません: " + AvError(code);
-        return false;
-    }
     if (!verified.context->iformat || !verified.context->iformat->name ||
         std::string(verified.context->iformat->name).find("mov") == std::string::npos) {
         error = L"保存後検証でMP4コンテナを確認できません。";
@@ -581,13 +575,6 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         std::string(input.context->iformat->name).find("mov") == std::string::npos) {
         discard(); result.error = L"入力ファイルは対応するMP4コンテナではありません。"; return result;
     }
-    code = avformat_find_stream_info(input.context, nullptr);
-    if (code < 0) {
-        discard(); result.cancelled = cancelled.load();
-        if (!result.cancelled) result.error = L"MP4ストリーム情報を取得できません: " + AvError(code);
-        return result;
-    }
-
     int videoIndex = -1, audioIndex = -1;
     for (unsigned int i = 0; i < input.context->nb_streams; ++i) {
         const AVStream* s = input.context->streams[i];
@@ -607,6 +594,29 @@ LosslessExportResult SaveMp4Lossless(const std::wstring& inputPath,
         discard(); result.error = L"対応していない音声トラックです。"; return result;
     }
     AVStream* inVideo = input.context->streams[videoIndex];
+    AVStream* inAudio = audioIndex >= 0 ? input.context->streams[audioIndex] : nullptr;
+    if (!inVideo || !inVideo->codecpar ||
+        inVideo->time_base.num <= 0 || inVideo->time_base.den <= 0 ||
+        (inAudio && (!inAudio->codecpar ||
+            inAudio->time_base.num <= 0 || inAudio->time_base.den <= 0))) {
+        discard(); result.error = L"MP4の映像または音声ストリーム情報が不正です。"; return result;
+    }
+    if (inAudio && (inVideo->start_time == AV_NOPTS_VALUE ||
+        inAudio->start_time == AV_NOPTS_VALUE)) {
+        code = avformat_find_stream_info(input.context, nullptr);
+        if (code < 0) {
+            discard(); result.cancelled = cancelled.load();
+            if (!result.cancelled) result.error = L"MP4の開始時刻情報を取得できません: " + AvError(code);
+            return result;
+        }
+        inVideo = input.context->streams[videoIndex];
+        inAudio = input.context->streams[audioIndex];
+        if (!inVideo || !inAudio ||
+            inVideo->start_time == AV_NOPTS_VALUE ||
+            inAudio->start_time == AV_NOPTS_VALUE) {
+            discard(); result.error = L"MP4の映像・音声の開始時刻を確認できません。"; return result;
+        }
+    }
     if (av_cmp_q(inVideo->time_base, start.timeBase) || av_cmp_q(inVideo->time_base, end.timeBase)) {
         discard(); result.error = L"境界検索後に映像の時間単位が変化しました。"; return result;
     }

@@ -49,7 +49,7 @@ jobs:
           # The vcpkg Windows port enables Media Foundation, but this application
           # uses D3D11VA for preview and WASAPI for audio output instead.
           string(REPLACE " --enable-mediafoundation" "" OPTIONS "${OPTIONS}")
-          string(APPEND OPTIONS " --disable-encoders --disable-decoders --enable-decoder=h264 --enable-decoder=hevc --enable-decoder=aac --enable-decoder=ac3 --enable-decoder=eac3")
+          string(APPEND OPTIONS " --disable-encoders --disable-decoders --enable-decoder=h264 --enable-decoder=hevc --enable-decoder=aac")
           string(APPEND OPTIONS " --disable-hwaccels --enable-hwaccel=h264_d3d11va2 --enable-hwaccel=hevc_d3d11va2 --disable-d3d12va --disable-dxva2")
           string(APPEND OPTIONS " --disable-parsers --enable-parser=h264 --enable-parser=hevc --enable-parser=ac3")
           string(APPEND OPTIONS " --disable-bsfs --enable-bsf=h264_mp4toannexb --enable-bsf=hevc_mp4toannexb --enable-bsf=aac_adtstoasc")
@@ -66,8 +66,6 @@ jobs:
             '--enable-decoder=h264',
             '--enable-decoder=hevc',
             '--enable-decoder=aac',
-            '--enable-decoder=ac3',
-            '--enable-decoder=eac3',
             '--disable-hwaccels',
             '--enable-hwaccel=h264_d3d11va2',
             '--enable-hwaccel=hevc_d3d11va2',
@@ -157,7 +155,7 @@ jobs:
 
           Write-Host "No dynamic MSVC runtime dependency detected."
 
-      - name: Create and verify ZIP
+      - name: Prepare and verify application package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -173,7 +171,7 @@ jobs:
           FFmpeg=9.1
           FFmpegFeatures=avcodec,avformat,swresample
           FFmpegEncoders=Disabled
-          FFmpegDecoders=h264,hevc,aac,ac3,eac3
+          FFmpegDecoders=h264,hevc,aac
           FFmpegHardwareAcceleration=h264_d3d11va2,hevc_d3d11va2
           FFmpegParsers=h264,hevc,ac3
           FFmpegBitstreamFilters=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc
@@ -190,38 +188,24 @@ jobs:
           FFmpeg project: https://ffmpeg.org/
           The FFmpeg libraries are dynamically linked DLLs and may be replaced independently.
           FFmpeg n9.1 corresponding source: https://github.com/FFmpeg/FFmpeg/tree/n9.1
-          This project disables FFmpeg encoders and limits enabled FFmpeg components to the MP4 editing, H.264/HEVC preview, and AAC/AC-3/E-AC-3 audio paths used by the application.
+          This project disables FFmpeg encoders and limits enabled FFmpeg components to the MP4 editing, H.264/HEVC preview, and AAC audio preview and AC-3/E-AC-3 packet-copy paths used by the application.
           FFmpeg license text and source are available from the upstream FFmpeg repository.
           "@ | Set-Content -LiteralPath "dist/THIRD-PARTY-NOTICES.txt" -Encoding utf8
 
-          $appZipPath = "dist/MP4LosslessCut-windows-x64.zip"
-          $temporaryAppZip = Join-Path $env:RUNNER_TEMP "MP4LosslessCut-windows-x64.zip"
-          $appFiles = @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt") + @(Get-ChildItem -LiteralPath "dist" -Filter *.dll -File | ForEach-Object { $_.Name })
-          Compress-Archive -Path ($appFiles | ForEach-Object { Join-Path "dist" $_ }) -DestinationPath $temporaryAppZip -Force
-          Copy-Item -LiteralPath $temporaryAppZip -Destination $appZipPath -Force
-
-          $testRoot = Join-Path $env:RUNNER_TEMP "mp4losslesscut-package-check"
-          if (Test-Path $testRoot) { Remove-Item $testRoot -Recurse -Force }
-          New-Item -ItemType Directory -Path $testRoot | Out-Null
-          $appTestRoot = Join-Path $testRoot "app"
-          New-Item -ItemType Directory -Path $appTestRoot | Out-Null
-          Expand-Archive -LiteralPath $appZipPath -DestinationPath $appTestRoot
-
           foreach ($relativePath in @("MP4LosslessCut.exe", "build-info.txt", "THIRD-PARTY-NOTICES.txt")) {
-            if (-not (Test-Path -LiteralPath (Join-Path $appTestRoot $relativePath) -PathType Leaf)) { throw "Required application package file is missing: $relativePath" }
+            if (-not (Test-Path -LiteralPath (Join-Path "dist" $relativePath) -PathType Leaf)) { throw "Required application package file is missing: $relativePath" }
           }
-          $dlls = @(Get-ChildItem -LiteralPath $appTestRoot -Filter *.dll -File)
-          if ($dlls.Count -lt 4) { throw "The application ZIP does not contain all expected FFmpeg runtime DLLs." }
-          $buildInfo = Get-Content -LiteralPath (Join-Path $appTestRoot "build-info.txt") -Raw
+          $dlls = @(Get-ChildItem -LiteralPath "dist" -Filter *.dll -File)
+          if ($dlls.Count -lt 4) { throw "The application package does not contain all expected FFmpeg runtime DLLs." }
+          $buildInfo = Get-Content -LiteralPath "dist/build-info.txt" -Raw
           if ($buildInfo -notmatch "(?m)^Commit=$([regex]::Escape($env:GITHUB_SHA))\s*$") { throw "The package build-info.txt does not match the source commit." }
           if ($buildInfo -notmatch "(?m)^Architecture=x64\s*$") { throw "The package is not marked as x64." }
-          Write-Host "Application ZIP size: $((Get-Item $appZipPath).Length) bytes"
           Write-Host "Application package contents verified."
 
       - name: Upload application artifact
         uses: actions/upload-artifact@v4
         with:
           name: MP4LosslessCut-windows-x64
-          path: dist/MP4LosslessCut-windows-x64.zip
+          path: dist/
           if-no-files-found: error
           retention-days: 1

@@ -1,5 +1,12 @@
 #pragma once
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -25,9 +32,9 @@ public:
     AudioPlayback(const AudioPlayback&) = delete;
     AudioPlayback& operator=(const AudioPlayback&) = delete;
 
-    bool Start(PacketQueue* packets, AVCodecParameters* parameters,
+    bool Start(PacketQueue* packets, const AVCodecParameters* parameters,
         AVRational timeBase, std::int64_t streamStartTimestamp,
-        double startSeconds, PlaybackStartGate* startGate,
+        double startSeconds, PlaybackStartGate& startGate,
         VideoPlayback* videoPlayback, std::wstring& error);
     void TogglePause();
     void RequestStop();
@@ -37,7 +44,7 @@ public:
     const std::atomic_bool* ClockActiveSource() const { return &clockActive_; }
 
 private:
-    void Run(PacketQueue* packets, AVCodecParameters* parameters,
+    void Run(PacketQueue* packets, const AVCodecParameters* parameters,
         AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds);
     std::thread worker_;
     std::atomic_bool stopping_{ false };
@@ -49,4 +56,5 @@ private:
     PlaybackStartGate* startGate_ = nullptr;
     VideoPlayback* videoPlayback_ = nullptr;
     PacketQueue* packets_ = nullptr;
+    HANDLE controlEvent_ = nullptr;
 };

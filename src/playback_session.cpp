@@ -1,4 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 
 #include "playback_session.h"
@@ -10,6 +11,7 @@ extern "C" {
 }
 
 #include <cstdint>
+#include <functional>
 #include <utility>
 
 namespace
@@ -39,24 +41,12 @@ namespace
         ~FormatOwner() { if (value) avformat_close_input(&value); }
     };
 
-    struct CodecParametersOwner
-    {
-        AVCodecParameters* value = avcodec_parameters_alloc();
-        ~CodecParametersOwner() { avcodec_parameters_free(&value); }
-    };
-
     struct PacketOwner
     {
         AVPacket* value = av_packet_alloc();
         ~PacketOwner() { av_packet_free(&value); }
     };
 
-    bool CopyCodecParameters(AVCodecParameters* destination,
-        const AVCodecParameters* source)
-    {
-        return destination && source &&
-            avcodec_parameters_copy(destination, source) >= 0;
-    }
 }
 
 PlaybackSession::~PlaybackSession()
@@ -65,7 +55,7 @@ PlaybackSession::~PlaybackSession()
 }
 
 bool PlaybackSession::Start(const std::wstring& path, HWND notifyWindow,
-    UINT frameMessage, double startSeconds, PlaybackStartGate* startGate,
+    UINT frameMessage, double startSeconds, PlaybackStartGate& startGate,
     VideoRenderer* renderer, std::wstring& error)
 {
     Stop();
@@ -74,13 +64,14 @@ bool PlaybackSession::Start(const std::wstring& path, HWND notifyWindow,
         return false;
     }
 
+    audioQueueEventReady_ = audioPackets_.EnableDataReadyEvent();
     audioPackets_.Reset();
     videoPackets_.Reset();
     stopping_.store(false);
 
     try {
         worker_ = std::thread(&PlaybackSession::Run, this, path,
-            notifyWindow, frameMessage, startSeconds, startGate, renderer);
+            notifyWindow, frameMessage, startSeconds, std::ref(startGate), renderer);
     } catch (...) {
         stopping_.store(true);
         error = L"共有再生スレッドを開始できません。";
@@ -112,7 +103,7 @@ void PlaybackSession::Stop()
 }
 
 void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
-    UINT frameMessage, double startSeconds, PlaybackStartGate* startGate,
+    UINT frameMessage, double startSeconds, PlaybackStartGate& startGate,
     VideoRenderer* renderer)
 {
     struct StartupStatus
@@ -125,14 +116,14 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                 gate->SetStartupFailure();
             }
         }
-    } startup{ startGate };
+    } startup{ &startGate };
 
+    FormatOwner format;
     try {
         const std::string utf8 = ToUtf8Path(path);
         if (utf8.empty())
             return;
 
-        FormatOwner format;
         format.value = avformat_alloc_context();
         if (!format.value)
             return;
@@ -141,11 +132,12 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
 
         if (avformat_open_input(&format.value, utf8.c_str(), nullptr, nullptr) < 0)
             return;
-        if (stopping_.load() || avformat_find_stream_info(format.value, nullptr) < 0)
-            return;
         if (stopping_.load())
             return;
 
+        // MP4 track headers provide the codec parameters and time bases used
+        // by playback. Avoid scanning packets just to populate unused stream
+        // duration and frame-rate metadata.
         const int videoIndex = av_find_best_stream(format.value,
             AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
         if (videoIndex < 0)
@@ -156,6 +148,12 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
         AVStream* videoStream = format.value->streams[videoIndex];
         AVStream* audioStream = audioIndex >= 0
             ? format.value->streams[audioIndex] : nullptr;
+        if (!videoStream || !videoStream->codecpar ||
+            videoStream->time_base.num <= 0 || videoStream->time_base.den <= 0)
+            return;
+        if (audioStream && (!audioStream->codecpar ||
+            audioStream->time_base.num <= 0 || audioStream->time_base.den <= 0))
+            audioStream = nullptr;
 
         if (startSeconds > 0.0) {
             const int64_t target = static_cast<int64_t>(startSeconds * AV_TIME_BASE);
@@ -173,19 +171,11 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                     ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
         }
 
-        CodecParametersOwner videoParameters;
-        CodecParametersOwner audioParameters;
-        if (!CopyCodecParameters(videoParameters.value, videoStream->codecpar))
-            return;
-        if (audioStream &&
-            !CopyCodecParameters(audioParameters.value, audioStream->codecpar))
-            audioStream = nullptr;
-
         PacketOwner packet;
         if (!packet.value)
             return;
 
-        bool audioEnabled = audioStream != nullptr;
+        bool audioEnabled = audioStream != nullptr && audioQueueEventReady_;
         {
             std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
             if (stopping_.load())
@@ -193,28 +183,26 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
 
             if (audioEnabled) {
                 std::wstring audioError;
-                if (!audio_.Start(&audioPackets_, audioParameters.value,
+                if (!audio_.Start(&audioPackets_, audioStream->codecpar,
                     audioStream->time_base,
                     audioStream->start_time != AV_NOPTS_VALUE ? audioStream->start_time : 0,
                     startSeconds, startGate, &video_, audioError)) {
                     audioEnabled = false;
-                    if (startGate) {
-                        startGate->SetAudioStartup(false, true);
+                    {
+                        startGate.SetAudioStartup(false, true);
                     }
                 }
-            } else if (startGate) {
-                startGate->SetAudioStartup(false, true);
+            } else {
+                startGate.SetAudioStartup(false, true);
             }
 
             std::wstring videoError;
-            if (!video_.Start(&videoPackets_, videoParameters.value,
+            if (!video_.Start(&videoPackets_, videoStream->codecpar,
                 videoStream->time_base,
                 videoStream->start_time != AV_NOPTS_VALUE ? videoStream->start_time : 0,
                 notifyWindow, frameMessage, audio_.ClockSource(),
                 audio_.ClockActiveSource(), startSeconds, startGate, renderer, videoError)) {
-                if (startGate) {
-                    startGate->SetVideoStartup(true, true);
-                }
+                startGate.SetVideoStartup(true, true);
                 audioPackets_.Close(true);
                 audio_.RequestStop();
                 audio_.Join();
@@ -243,8 +231,8 @@ void PlaybackSession::Run(std::wstring path, HWND notifyWindow,
                 if (audioEnabled) {
                     queued = audioPackets_.Push(packet.value, stopping_,
                         kAudioQueueBytes, kAudioQueuePackets);
-                    if (!queued && startGate && startGate->audioReady.load() &&
-                        !startGate->audioAvailable.load())
+                    if (!queued && startGate.audioReady.load() &&
+                        !startGate.audioAvailable.load())
                         queued = true;
                 }
             } else if (packet.value->stream_index == videoIndex) {

@@ -1,4 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <audioclient.h>
 #include <mmdeviceapi.h>
@@ -207,7 +208,7 @@ namespace
         void Consume(size_t bytes) noexcept
         {
             offset_ += bytes;
-            if (offset_ > 65536 || offset_ == size_)
+            if (offset_ == size_)
                 Compact();
         }
 
@@ -335,9 +336,9 @@ namespace
 
 AudioPlayback::~AudioPlayback() { Stop(); }
 
-bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
+bool AudioPlayback::Start(PacketQueue* packets, const AVCodecParameters* parameters,
     AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds,
-    PlaybackStartGate* startGate, VideoPlayback* videoPlayback, std::wstring& error)
+    PlaybackStartGate& startGate, VideoPlayback* videoPlayback, std::wstring& error)
 {
     Stop();
     if (!packets || !parameters) {
@@ -345,19 +346,28 @@ bool AudioPlayback::Start(PacketQueue* packets, AVCodecParameters* parameters,
         return false;
     }
     stopping_.store(false);
-    paused_.store(false);
     clockSeconds_.store(startSeconds);
-    startGate_ = startGate;
+    startGate_ = &startGate;
     videoPlayback_ = videoPlayback;
-    if (startGate_)
-        startGate_->SetAudioClockActive(clockActive_, false);
-    else
-        clockActive_.store(false);
     packets_ = packets;
+    startGate_->SetAudioClockActive(clockActive_, false);
+    {
+        std::lock_guard<std::mutex> lock(pauseMutex_);
+        paused_.store(false);
+        controlEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    if (!controlEvent_) {
+        packets_ = nullptr;
+        videoPlayback_ = nullptr;
+        error = L"音声制御イベントを作成できません。";
+        return false;
+    }
     try {
         worker_ = std::thread(&AudioPlayback::Run, this, packets, parameters,
             timeBase, streamStartTimestamp, startSeconds);
     } catch (...) {
+        CloseHandle(controlEvent_);
+        controlEvent_ = nullptr;
         packets_ = nullptr;
         videoPlayback_ = nullptr;
         error = L"音声再生スレッドを開始できません。";
@@ -371,6 +381,7 @@ void AudioPlayback::TogglePause()
     {
         std::lock_guard<std::mutex> lock(pauseMutex_);
         paused_.store(!paused_.load());
+        if (controlEvent_) SetEvent(controlEvent_);
     }
     pauseCondition_.notify_all();
 }
@@ -383,6 +394,7 @@ void AudioPlayback::RequestStop()
             startGate_->RequestStop(stopping_);
         else
             stopping_.store(true);
+        if (controlEvent_) SetEvent(controlEvent_);
     }
     pauseCondition_.notify_all();
 }
@@ -390,7 +402,11 @@ void AudioPlayback::RequestStop()
 void AudioPlayback::Join()
 {
     if (worker_.joinable()) worker_.join();
-    startGate_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(pauseMutex_);
+        if (controlEvent_) { CloseHandle(controlEvent_); controlEvent_ = nullptr; }
+        startGate_ = nullptr;
+    }
     videoPlayback_ = nullptr;
     packets_ = nullptr;
 }
@@ -402,7 +418,7 @@ void AudioPlayback::Stop()
     Join();
 }
 
-void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
+void AudioPlayback::Run(PacketQueue* packets, const AVCodecParameters* parameters,
     AVRational timeBase, std::int64_t streamStartTimestamp, double startSeconds)
 {
     struct StartupStatus
@@ -490,8 +506,7 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
     av_channel_layout_uninit(&inputLayout);
 
     startup.MarkReady(true);
-    if (startGate_)
-        startGate_->WaitUntilReleased(stopping_);
+    startGate_->WaitUntilReleased(stopping_);
     if (stopping_.load()) {
         return;
     }
@@ -505,6 +520,7 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
     bool clientStarted = false;
     bool clientPaused = false;
     uint64_t submittedFrames = 0;
+    uint64_t lastPlayedFrames = 0;
 
     auto queuedBytes = [&]() -> size_t { return pending.QueuedBytes(); };
 
@@ -523,6 +539,8 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         if (clientPaused) {
             if (FAILED(audioClient->Start())) break;
             clientPaused = false;
+            if (videoPlayback_)
+                videoPlayback_->NotifyAudioClockChanged();
         }
 
         // Decode one packet at a time. If send_packet reports EAGAIN, drain
@@ -549,7 +567,13 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
         PacketQueue::Item packet;
         while (!inputEnded && !stopping_.load() && !paused_.load() &&
             queuedBytes() < maxQueuedBytes) {
-            if (!packets || !packets->Pop(packet, stopping_)) {
+            const auto popResult = packets
+                ? packets->TryPop(packet, stopping_)
+                : PacketQueue::TryPopResult::Closed;
+            if (popResult == PacketQueue::TryPopResult::Empty) {
+                break;
+            }
+            if (popResult == PacketQueue::TryPopResult::Closed) {
                 inputEnded = true;
                 break;
             }
@@ -628,16 +652,30 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
              (inputEnded && queuedBytes() > 0))) {
             if (FAILED(audioClient->Start())) break;
             clientStarted = true;
-            if (startGate_)
-                startGate_->SetAudioClockActive(clockActive_, true);
-            else
-                clockActive_.store(true);
+            startGate_->SetAudioClockActive(clockActive_, true);
+            if (videoPlayback_)
+                videoPlayback_->NotifyAudioClockChanged();
         }
 
-        if (clientStarted) {
-            const DWORD waitResult = WaitForSingleObject(audioEvent.value, 20);
-            if (waitResult == WAIT_FAILED) break;
+        if (!clientStarted && inputEnded && decoderFlushed && queuedBytes() == 0)
+            break;
 
+        HANDLE waitHandles[3] = { controlEvent_, nullptr, nullptr };
+        DWORD waitCount = 1;
+        if (clientStarted)
+            waitHandles[waitCount++] = audioEvent.value;
+        const bool waitForPackets = !inputEnded && queuedBytes() < maxQueuedBytes;
+        if (waitForPackets)
+            waitHandles[waitCount++] = packets->DataReadyEvent();
+        const DWORD waitResult = WaitForMultipleObjects(
+            waitCount, waitHandles, FALSE, INFINITE);
+        if (waitResult == WAIT_FAILED) break;
+        if (waitResult == WAIT_OBJECT_0)
+            continue;
+        if (!clientStarted || waitResult != WAIT_OBJECT_0 + 1)
+            continue;
+
+        {
             UINT32 padding = 0;
             if (FAILED(audioClient->GetCurrentPadding(&padding))) break;
             const UINT32 available = padding < bufferFrames ? bufferFrames - padding : 0;
@@ -656,39 +694,27 @@ void AudioPlayback::Run(PacketQueue* packets, AVCodecParameters* parameters,
 
             UINT32 currentPadding = 0;
             if (SUCCEEDED(audioClient->GetCurrentPadding(&currentPadding))) {
-                const uint64_t playedFrames = submittedFrames > currentPadding
+                const uint64_t sampledFrames = submittedFrames > currentPadding
                     ? submittedFrames - currentPadding : 0;
-                clockSeconds_.store(startSeconds + static_cast<double>(playedFrames) / mixFormat.value->nSamplesPerSec);
-                if (videoPlayback_)
-                    videoPlayback_->NotifyAudioClockChanged();
+                lastPlayedFrames = (std::max)(lastPlayedFrames, sampledFrames);
+                clockSeconds_.store(startSeconds + static_cast<double>(lastPlayedFrames) / mixFormat.value->nSamplesPerSec);
             }
             if (inputEnded && decoderFlushed && queuedBytes() == 0 && currentPadding == 0)
                 break;
-        } else if (inputEnded && decoderFlushed && queuedBytes() == 0) {
-            break;
         }
     }
 
-    if (startGate_)
-        startGate_->SetAudioClockActive(clockActive_, false);
-    else
-        clockActive_.store(false);
+    startGate_->SetAudioClockActive(clockActive_, false);
     if (videoPlayback_)
         videoPlayback_->NotifyAudioClockChanged();
     if (clientStarted) audioClient->Stop();
     } catch (const std::exception&) {
-        if (startGate_)
-            startGate_->SetAudioClockActive(clockActive_, false);
-        else
-            clockActive_.store(false);
+        startGate_->SetAudioClockActive(clockActive_, false);
         if (videoPlayback_)
             videoPlayback_->NotifyAudioClockChanged();
         AudioDiagnostic(L"worker caught a standard C++ exception");
     } catch (...) {
-        if (startGate_)
-            startGate_->SetAudioClockActive(clockActive_, false);
-        else
-            clockActive_.store(false);
+        startGate_->SetAudioClockActive(clockActive_, false);
         if (videoPlayback_)
             videoPlayback_->NotifyAudioClockChanged();
         AudioDiagnostic(L"worker caught an unknown exception");
