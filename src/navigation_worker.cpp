@@ -50,25 +50,8 @@ namespace
     {
         if (!source || !IsSupportedFrameSize(source->width, source->height))
             return false;
-        const auto format = static_cast<AVPixelFormat>(source->format);
-        if (format == AV_PIX_FMT_D3D11) {
-            const auto* frames = source->hw_frames_ctx
-                ? reinterpret_cast<const AVHWFramesContext*>(source->hw_frames_ctx->data)
-                : nullptr;
-            if (!source->data[0] || !frames ||
-                frames->sw_format != AV_PIX_FMT_NV12 ||
-                (source->width & 1) || (source->height & 1))
-                return false;
-        } else if (format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) {
-            const int chromaWidth = (source->width + 1) / 2;
-            if (!source->data[0] || !source->data[1] || !source->data[2] ||
-                source->linesize[0] < source->width ||
-                source->linesize[1] < chromaWidth ||
-                source->linesize[2] < chromaWidth)
-                return false;
-        } else {
+        if (!IsValidSharedD3D11Frame(source))
             return false;
-        }
         AVFrame* copy = av_frame_alloc();
         if (!copy || av_frame_ref(copy, source) < 0) {
             av_frame_free(&copy);
@@ -78,8 +61,7 @@ namespace
             [](AVFrame* value) { av_frame_free(&value); });
         metadata.width = source->width;
         metadata.height = source->height;
-        metadata.fullRange = format == AV_PIX_FMT_YUVJ420P ||
-            source->color_range == AVCOL_RANGE_JPEG;
+        metadata.fullRange = source->color_range == AVCOL_RANGE_JPEG;
         metadata.bt709 = source->colorspace == AVCOL_SPC_BT709 ||
             (source->colorspace == AVCOL_SPC_UNSPECIFIED && source->height >= 720);
         return true;
