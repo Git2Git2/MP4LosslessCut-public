@@ -11,7 +11,6 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
-#include <libavutil/pixdesc.h>
 #include <libavutil/mathematics.h>
 }
 
@@ -173,26 +172,13 @@ void VideoPlayback::Run(PacketQueue* packets, const AVCodecParameters* parameter
         codec = avcodec_alloc_context3(decoder);
         if (codec && avcodec_parameters_to_context(codec, parameters) >= 0) {
             codec->pkt_timebase = timeBase;
-            const bool hardwareConfigured = ConfigureSharedD3D11Decoder(
-                codec, decoder, renderer, &hardwareState);
-            if (hardwareConfigured) codec->thread_count = 1;
-            if (hardwareConfigured && avcodec_open2(codec, decoder, nullptr) >= 0)
-                codecOpened = true;
-            if (!codecOpened)
-                avcodec_free_context(&codec);
-        } else {
+            if (ConfigureSharedD3D11Decoder(codec, decoder, renderer, &hardwareState)) {
+                codec->thread_count = 1;
+                codecOpened = avcodec_open2(codec, decoder, nullptr) >= 0;
+            }
+        }
+        if (!codecOpened)
             avcodec_free_context(&codec);
-        }
-    }
-
-    // Fall back to software decoding if D3D11VA device or decoder setup fails.
-    if (!codecOpened && decoder) {
-        codec = avcodec_alloc_context3(decoder);
-        if (codec && avcodec_parameters_to_context(codec, parameters) >= 0) {
-            codec->pkt_timebase = timeBase;
-            if (avcodec_open2(codec, decoder, nullptr) >= 0)
-                codecOpened = true;
-        }
     }
     if (!codecOpened || !codec || !frame || !displayFrame) {
         av_frame_free(&displayFrame);
@@ -242,34 +228,16 @@ void VideoPlayback::Run(PacketQueue* packets, const AVCodecParameters* parameter
         av_frame_move_ref(displayFrame, decoded);
         decoded = displayFrame;
 
-        const auto format = static_cast<AVPixelFormat>(decoded->format);
-        const int width = decoded->width;
-        const int height = decoded->height;
-        const int chromaWidth = width > 0 ? width / 2 + width % 2 : 0;
-        const bool d3d11Frame = format == AV_PIX_FMT_D3D11;
-        if (!IsSupportedFrameSize(width, height))
+        if (!IsValidSharedD3D11Frame(decoded))
             return false;
-        if (d3d11Frame) {
-            if (!decoded->data[0] || !decoded->hw_frames_ctx ||
-                (width & 1) || (height & 1))
-                return false;
-        } else if ((format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) ||
-            !decoded->data[0] || !decoded->data[1] || !decoded->data[2] ||
-            decoded->linesize[0] < width || decoded->linesize[1] < chromaWidth ||
-            decoded->linesize[2] < chromaWidth) {
-            return false;
-        }
 
-        // The view references the current AVFrame until the UI acknowledges
-        // that its CPU copy or GPU draw commands have been submitted.
         VideoFrameView& output = currentFrameView_;
         output.width = width;
         output.height = height;
-        output.d3d11 = d3d11Frame;
-        output.d3d11Texture = d3d11Frame ? decoded->data[0] : nullptr;
-        output.d3d11ArraySlice = d3d11Frame
-            ? static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(decoded->data[1]))
-            : 0;
+        output.d3d11 = true;
+        output.d3d11Texture = decoded->data[0];
+        output.d3d11ArraySlice = static_cast<std::uint32_t>(
+            reinterpret_cast<std::uintptr_t>(decoded->data[1]));
         output.timestampValid = pts != AV_NOPTS_VALUE && timeBase.num > 0 && timeBase.den > 0;
         if (output.timestampValid) {
             output.pts = pts;
@@ -277,21 +245,9 @@ void VideoPlayback::Run(PacketQueue* packets, const AVCodecParameters* parameter
             output.timeBaseDen = timeBase.den;
             output.seconds = displayedSeconds;
         }
-        output.fullRange = format == AV_PIX_FMT_YUVJ420P ||
-            decoded->color_range == AVCOL_RANGE_JPEG;
+        output.fullRange = decoded->color_range == AVCOL_RANGE_JPEG;
         output.bt709 = decoded->colorspace == AVCOL_SPC_BT709 ||
             (decoded->colorspace == AVCOL_SPC_UNSPECIFIED && height >= 720);
-        for (int plane = 0; plane < 3; ++plane) {
-            if (d3d11Frame) {
-                output.planes[plane] = nullptr;
-                output.strides[plane] = 0;
-            } else {
-                if (decoded->linesize[plane] <= 0)
-                    return false;
-                output.planes[plane] = decoded->data[plane];
-                output.strides[plane] = decoded->linesize[plane];
-            }
-        }
 
         // The first displayable frame is ready without an intermediate CPU copy.
         // Keep the existing startup gate semantics, including slow seeks.
