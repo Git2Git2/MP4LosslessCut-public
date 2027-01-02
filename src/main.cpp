@@ -473,56 +473,16 @@ namespace
         bool rendered = false;
         if (owned->avFrame) {
             const AVFrame* decoded = owned->avFrame.get();
-            const auto format = static_cast<AVPixelFormat>(decoded->format);
-            if (format == AV_PIX_FMT_D3D11) {
-                const auto* frames = decoded->hw_frames_ctx
-                    ? reinterpret_cast<const AVHWFramesContext*>(decoded->hw_frames_ctx->data)
-                    : nullptr;
-                if (decoded->data[0] && frames &&
-                    frames->sw_format == AV_PIX_FMT_NV12 &&
-                    IsSupportedFrameSize(decoded->width, decoded->height) &&
-                    !(decoded->width & 1) && !(decoded->height & 1)) {
-                    rendered = g_videoRenderer.SetD3D11Frame(
-                        reinterpret_cast<ID3D11Texture2D*>(decoded->data[0]),
-                        static_cast<UINT>(reinterpret_cast<std::uintptr_t>(decoded->data[1])),
-                        decoded->width, decoded->height,
-                        owned->frame.fullRange, owned->frame.bt709, renderError);
-                    if (rendered && g_repeatHeld)
-                        g_navigationDisplayedFrame = std::move(owned->avFrame);
-                } else {
-                    renderError = L"D3D11ナビゲーション映像の形式が不正です。";
-                }
-            } else if (format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) {
-                const int chromaWidth = (decoded->width + 1) / 2;
-                if (IsSupportedFrameSize(decoded->width, decoded->height) &&
-                    decoded->data[0] && decoded->data[1] && decoded->data[2] &&
-                    decoded->linesize[0] >= decoded->width &&
-                    decoded->linesize[1] >= chromaWidth &&
-                    decoded->linesize[2] >= chromaWidth) {
-                    VideoFrameView view{};
-                    view.width = owned->frame.width;
-                    view.height = owned->frame.height;
-                    view.fullRange = owned->frame.fullRange;
-                    view.bt709 = owned->frame.bt709;
-                    view.timestampValid = owned->frame.timestampValid;
-                    view.pts = owned->frame.pts;
-                    view.timeBaseNum = owned->frame.timeBaseNum;
-                    view.timeBaseDen = owned->frame.timeBaseDen;
-                    view.seconds = owned->frame.seconds;
-                    view.planes[0] = decoded->data[0];
-                    view.planes[1] = decoded->data[1];
-                    view.planes[2] = decoded->data[2];
-                    view.strides[0] = decoded->linesize[0];
-                    view.strides[1] = decoded->linesize[1];
-                    view.strides[2] = decoded->linesize[2];
-                    rendered = g_videoRenderer.SetFrame(view, renderError);
-                    if (rendered)
-                        g_navigationDisplayedFrame.reset();
-                } else {
-                    renderError = L"CPUナビゲーション映像の形式が不正です。";
-                }
+            if (IsValidSharedD3D11Frame(decoded)) {
+                rendered = g_videoRenderer.SetD3D11Frame(
+                    reinterpret_cast<ID3D11Texture2D*>(decoded->data[0]),
+                    static_cast<UINT>(reinterpret_cast<std::uintptr_t>(decoded->data[1])),
+                    decoded->width, decoded->height,
+                    owned->frame.fullRange, owned->frame.bt709, renderError);
+                if (rendered && g_repeatHeld)
+                    g_navigationDisplayedFrame = std::move(owned->avFrame);
             } else {
-                renderError = L"ナビゲーション映像の形式が対応していません。";
+                renderError = L"D3D11ナビゲーション映像の形式が不正です。";
             }
         } else {
             renderError = L"ナビゲーション映像フレームを保持できませんでした。";
@@ -910,7 +870,7 @@ namespace
             }
             ~PresentationAck() { Send(); }
         } presentationAck{ &g_seekPreviewWorker,
-            static_cast<bool>(owned->gpuFrame) || static_cast<bool>(owned->cpuFrame), owned->serial };
+            static_cast<bool>(owned->gpuFrame), owned->serial };
         if (!owned->success) {
             if (!g_seekPreviewActive || !g_videoLoaded ||
                 (!owned->workerFailed && owned->serial != 0 &&
@@ -944,7 +904,7 @@ namespace
         bool rendered = false;
         if (owned->gpuFrame) {
             AVFrame* gpu = owned->gpuFrame.get();
-            if (gpu->format == AV_PIX_FMT_D3D11 && gpu->data[0]) {
+            if (IsValidSharedD3D11Frame(gpu)) {
                 rendered = g_videoRenderer.SetD3D11Frame(
                     reinterpret_cast<ID3D11Texture2D*>(gpu->data[0]),
                     static_cast<UINT>(reinterpret_cast<std::uintptr_t>(gpu->data[1])),
@@ -955,37 +915,6 @@ namespace
             }
             if (rendered)
                 g_seekPreviewDisplayedFrame = std::move(owned->gpuFrame);
-        } else if (owned->cpuFrame) {
-            const AVFrame* cpu = owned->cpuFrame.get();
-            const auto format = static_cast<AVPixelFormat>(cpu->format);
-            if ((format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) &&
-                IsSupportedFrameSize(cpu->width, cpu->height) &&
-                cpu->data[0] && cpu->data[1] && cpu->data[2] &&
-                cpu->linesize[0] >= cpu->width &&
-                cpu->linesize[1] >= (cpu->width + 1) / 2 &&
-                cpu->linesize[2] >= (cpu->width + 1) / 2) {
-                VideoFrameView view{};
-                view.width = cpu->width;
-                view.height = cpu->height;
-                view.fullRange = owned->frame.fullRange;
-                view.bt709 = owned->frame.bt709;
-                view.timestampValid = owned->frame.timestampValid;
-                view.pts = owned->frame.pts;
-                view.timeBaseNum = owned->frame.timeBaseNum;
-                view.timeBaseDen = owned->frame.timeBaseDen;
-                view.seconds = owned->frame.seconds;
-                view.planes[0] = cpu->data[0];
-                view.planes[1] = cpu->data[1];
-                view.planes[2] = cpu->data[2];
-                view.strides[0] = cpu->linesize[0];
-                view.strides[1] = cpu->linesize[1];
-                view.strides[2] = cpu->linesize[2];
-                rendered = g_videoRenderer.SetFrame(view, renderError);
-            } else {
-                renderError = L"CPUプレビュー映像の形式が不正です。";
-            }
-            if (rendered)
-                g_seekPreviewDisplayedFrame.reset();
         } else {
             renderError = L"プレビュー映像フレームを保持できませんでした。";
         }
@@ -1031,10 +960,7 @@ namespace
         if (resumePlayback) {
             // The preview decoder is no longer needed once playback resumes.
             StopSeekPreview(GetParent(g_seekBar));
-            // SetFrame has uploaded the preview pixels to D3D11; release the
-            // temporary CPU-side YUV buffers before starting playback workers.
             owned->frame = VideoFrame{};
-            owned->cpuFrame.reset();
 
             std::wstring startError;
             if (StartPlaybackWorkers(GetParent(g_seekBar), owned->seconds, startError)) {
@@ -1146,47 +1072,16 @@ namespace
             std::wstring renderError;
             bool rendered = false;
             const AVFrame* decoded = result->firstFrame.decodedFrame.get();
-            if (decoded && decoded->format == AV_PIX_FMT_D3D11 && decoded->data[0]) {
-                const auto* frames = decoded->hw_frames_ctx
-                    ? reinterpret_cast<const AVHWFramesContext*>(decoded->hw_frames_ctx->data)
-                    : nullptr;
-                if (frames && frames->sw_format == AV_PIX_FMT_NV12 &&
-                    IsSupportedFrameSize(decoded->width, decoded->height) &&
-                    !(decoded->width & 1) && !(decoded->height & 1)) {
-                    rendered = g_videoRenderer.SetD3D11Frame(
-                        reinterpret_cast<ID3D11Texture2D*>(decoded->data[0]),
-                        static_cast<UINT>(reinterpret_cast<std::uintptr_t>(decoded->data[1])),
-                        decoded->width, decoded->height,
-                        result->firstFrame.fullRange, result->firstFrame.bt709, renderError);
-                    if (rendered)
-                        g_videoRenderer.TrimD3D11ViewCache();
-                } else {
-                    renderError = L"D3D11先頭フレームの形式が不正です。";
-                }
-            } else if (decoded &&
-                (decoded->format == AV_PIX_FMT_YUV420P ||
-                    decoded->format == AV_PIX_FMT_YUVJ420P) &&
-                IsSupportedFrameSize(decoded->width, decoded->height) &&
-                decoded->data[0] && decoded->data[1] && decoded->data[2]) {
-                VideoFrameView view{};
-                view.width = decoded->width;
-                view.height = decoded->height;
-                view.fullRange = result->firstFrame.fullRange;
-                view.bt709 = result->firstFrame.bt709;
-                view.timestampValid = result->firstFrame.timestampValid;
-                view.pts = result->firstFrame.pts;
-                view.timeBaseNum = result->firstFrame.timeBaseNum;
-                view.timeBaseDen = result->firstFrame.timeBaseDen;
-                view.seconds = result->firstFrame.seconds;
-                view.planes[0] = decoded->data[0];
-                view.planes[1] = decoded->data[1];
-                view.planes[2] = decoded->data[2];
-                view.strides[0] = decoded->linesize[0];
-                view.strides[1] = decoded->linesize[1];
-                view.strides[2] = decoded->linesize[2];
-                rendered = g_videoRenderer.SetFrame(view, renderError);
+            if (IsValidSharedD3D11Frame(decoded)) {
+                rendered = g_videoRenderer.SetD3D11Frame(
+                    reinterpret_cast<ID3D11Texture2D*>(decoded->data[0]),
+                    static_cast<UINT>(reinterpret_cast<std::uintptr_t>(decoded->data[1])),
+                    decoded->width, decoded->height,
+                    result->firstFrame.fullRange, result->firstFrame.bt709, renderError);
+                if (rendered)
+                    g_videoRenderer.TrimD3D11ViewCache();
             } else {
-                renderError = L"先頭映像フレームを保持できませんでした。";
+                renderError = L"D3D11先頭フレームの形式が不正です。";
             }
             if (!rendered) {
                 ResetMediaState(window);
@@ -1222,12 +1117,10 @@ namespace
         bool rendered = true;
         if (frame) {
             std::wstring error;
-            rendered = frame->d3d11
-                ? g_videoRenderer.SetD3D11Frame(
-                    static_cast<ID3D11Texture2D*>(frame->d3d11Texture),
-                    static_cast<UINT>(frame->d3d11ArraySlice),
-                    frame->width, frame->height, frame->fullRange, frame->bt709, error)
-                : g_videoRenderer.SetFrame(*frame, error);
+            rendered = g_videoRenderer.SetD3D11Frame(
+                static_cast<ID3D11Texture2D*>(frame->d3d11Texture),
+                static_cast<UINT>(frame->d3d11ArraySlice),
+                frame->width, frame->height, frame->fullRange, frame->bt709, error);
             if (!rendered) {
                 SetStatusMessage(error.c_str());
             } else if (frame->timestampValid) {
@@ -1289,6 +1182,12 @@ namespace
             SetStatusMessage(g_isSaving
                 ? L"保存中は新しいファイルを読み込めません。"
                 : L"現在のMP4を解析中です。完了後にもう一度ドロップしてください。");
+            return;
+        }
+
+        if (!g_videoRenderer.D3D11VideoSupportEnabled()) {
+            DragFinish(drop);
+            SetStatusMessage(L"D3D11ハードウェア映像機能を初期化できないため、動画を読み込めません。");
             return;
         }
 
