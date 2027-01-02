@@ -48,28 +48,6 @@ namespace
 
 namespace
 {
-    // Keep the SEH boundary in a small function with no C++ objects that
-    // require stack unwinding. This lets diagnostics identify a fault inside
-    // the D3D11 call instead of terminating the entire application.
-    DWORD TryUpdateSubresource(
-        ID3D11DeviceContext* context,
-        ID3D11Resource* resource,
-        const void* data,
-        UINT rowPitch,
-        UINT depthPitch)
-    {
-        __try {
-            context->UpdateSubresource(resource, 0, nullptr, data, rowPitch, depthPitch);
-            return ERROR_SUCCESS;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) {
-            return GetExceptionCode();
-        }
-    }
-}
-
-namespace
-{
     const char* kVertexShader = R"(
 struct VSOut { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
 VSOut main(uint id : SV_VertexID)
@@ -83,37 +61,24 @@ VSOut main(uint id : SV_VertexID)
 })";
 
     const char* kPixelShader = R"(
-Texture2D texY : register(t0);
-Texture2D texU : register(t1);
-Texture2D texV : register(t2);
-Texture2DArray texYArray : register(t4);
-Texture2DArray texUVArray : register(t5);
+Texture2DArray texY : register(t0);
+Texture2DArray texUV : register(t1);
 SamplerState sampleLinear : register(s0);
-cbuffer ColorInfo : register(b0) { float4 flags; float4 uvScale; };
+cbuffer ColorInfo : register(b0) { float4 colorInfo; };
 float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
 {
-    float2 sampleUv = uv * uvScale.xy;
-    float y;
-    float u;
-    float v;
-    if (flags.z > 0.5) {
-        float3 arrayUv = float3(sampleUv, 0.0);
-        y = texYArray.Sample(sampleLinear, arrayUv).r;
-        float2 chroma = texUVArray.Sample(sampleLinear, arrayUv).rg;
-        u = chroma.r - 0.5;
-        v = chroma.g - 0.5;
-    } else {
-        y = texY.Sample(sampleLinear, sampleUv).r;
-        u = texU.Sample(sampleLinear, sampleUv).r - 0.5;
-        v = texV.Sample(sampleLinear, sampleUv).r - 0.5;
-    }
-    if (flags.x < 0.5) {
+    float3 arrayUv = float3(uv * colorInfo.zw, 0.0);
+    float y = texY.Sample(sampleLinear, arrayUv).r;
+    float2 chroma = texUV.Sample(sampleLinear, arrayUv).rg;
+    float u = chroma.r - 0.5;
+    float v = chroma.g - 0.5;
+    if (colorInfo.x < 0.5) {
         y = (y - 16.0 / 255.0) * (255.0 / 219.0);
         u *= 255.0 / 224.0;
         v *= 255.0 / 224.0;
     }
     float3 rgb;
-    if (flags.y > 0.5) {
+    if (colorInfo.y > 0.5) {
         rgb.r = y + 1.5748 * v;
         rgb.g = y - 0.1873 * u - 0.4681 * v;
         rgb.b = y + 1.8556 * u;
@@ -154,8 +119,6 @@ struct VideoRenderer::Impl
     ComPtr<ID3D11PixelShader> pixelShader;
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Buffer> colorBuffer;
-    ComPtr<ID3D11Texture2D> yTexture, uTexture, vTexture;
-    ComPtr<ID3D11ShaderResourceView> yView, uView, vView;
     struct Nv12ViewCacheEntry {
         ComPtr<ID3D11Texture2D> texture;
         ComPtr<ID3D11ShaderResourceView> yView;
@@ -170,8 +133,7 @@ struct VideoRenderer::Impl
     ComPtr<ID3D11Texture2D> retainedNv12Texture;
     ComPtr<ID3D11ShaderResourceView> retainedNv12YView;
     ComPtr<ID3D11ShaderResourceView> retainedNv12UvView;
-    bool nv12Frame = false;
-    float colorConstants[8]{};
+    float colorConstants[4]{};
     bool colorConstantsValid = false;
     int frameWidth = 0;
     int frameHeight = 0;
@@ -182,12 +144,12 @@ struct VideoRenderer::Impl
     void UpdateColorConstants(const float* values)
     {
         bool changed = !colorConstantsValid;
-        for (int i = 0; i < 8 && !changed; ++i)
+        for (int i = 0; i < 4 && !changed; ++i)
             changed = colorConstants[i] != values[i];
         if (!changed)
             return;
         context->UpdateSubresource(colorBuffer.Get(), 0, nullptr, values, 0, 0);
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < 4; ++i)
             colorConstants[i] = values[i];
         colorConstantsValid = true;
     }
@@ -237,27 +199,11 @@ bool VideoRenderer::Initialize(HWND window, std::wstring& error)
         &sd, &impl_->swapChain, &impl_->device, &obtained, &impl_->context);
     impl_->videoSupportEnabled = SUCCEEDED(hr);
     if (FAILED(hr)) {
-        // A failed creation attempt may leave partial COM outputs. Clear them
-        // before retrying without video support so ordinary rendering remains
-        // available on GPUs/drivers that cannot create a video-capable device.
-        impl_->swapChain.Reset();
-        impl_->context.Reset();
-        impl_->device.Reset();
-        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
-            &sd, &impl_->swapChain, &impl_->device, &obtained, &impl_->context);
-    }
-    if (FAILED(hr)) {
         impl_->swapChain.Reset();
         impl_->context.Reset();
         impl_->device.Reset();
         impl_->videoSupportEnabled = false;
-        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
-            &sd, &impl_->swapChain, &impl_->device, &obtained, &impl_->context);
-    }
-    if (FAILED(hr)) {
-        error = L"D3D11デバイスを初期化できません。";
+        error = L"D3D11 VIDEO_SUPPORT対応デバイスを初期化できません。";
         return false;
     }
 
@@ -281,7 +227,7 @@ bool VideoRenderer::Initialize(HWND window, std::wstring& error)
     }
 
     D3D11_BUFFER_DESC cb{};
-    cb.ByteWidth = 32;
+    cb.ByteWidth = 16;
     cb.Usage = D3D11_USAGE_DEFAULT;
     cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     if (FAILED(impl_->device->CreateBuffer(&cb, nullptr, &impl_->colorBuffer)) ||
@@ -377,141 +323,10 @@ bool VideoRenderer::SetD3D11Frame(ID3D11Texture2D* texture, UINT arraySlice,
     impl_->nv12Frame = true;
     impl_->frameWidth = width;
     impl_->frameHeight = height;
-    const float constants[8] = {
-        fullRange ? 1.0f : 0.0f, bt709 ? 1.0f : 0.0f, 1.0f, 0.0f,
+    const float constants[4] = {
+        fullRange ? 1.0f : 0.0f, bt709 ? 1.0f : 0.0f,
         static_cast<float>(width) / textureDesc.Width,
-        static_cast<float>(height) / textureDesc.Height, 0.0f, 0.0f
-    };
-    impl_->UpdateColorConstants(constants);
-    RenderLocked();
-    return true;
-}
-
-bool VideoRenderer::SetFrame(const VideoFrameView& frame, std::wstring& error)
-{
-    std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
-    return SetFrameLocked(frame, error);
-}
-
-bool VideoRenderer::SetFrameLocked(const VideoFrameView& frame, std::wstring& error)
-{
-    const int chromaWidth = frame.width > 0
-        ? frame.width / 2 + frame.width % 2 : 0;
-    const int chromaHeight = frame.height > 0
-        ? frame.height / 2 + frame.height % 2 : 0;
-    if (!impl_->initialized || !IsSupportedFrameSize(frame.width, frame.height) ||
-        !frame.planes[0] || !frame.planes[1] || !frame.planes[2] ||
-        frame.strides[0] < frame.width ||
-        frame.strides[1] < chromaWidth || frame.strides[2] < chromaWidth ||
-        frame.strides[0] <= 0 || frame.strides[1] <= 0 || frame.strides[2] <= 0) {
-        error = L"映像フレームのデータが不正です。";
-        return false;
-    }
-
-    const UINT cw = static_cast<UINT>(chromaWidth);
-    const UINT ch = static_cast<UINT>(chromaHeight);
-    const UINT dims[3][2] = {
-        {static_cast<UINT>(frame.width), static_cast<UINT>(frame.height)},
-        {cw, ch}, {cw, ch}
-    };
-
-    if (impl_->frameWidth != frame.width || impl_->frameHeight != frame.height ||
-        !impl_->yTexture || !impl_->uTexture || !impl_->vTexture) {
-        impl_->yView.Reset(); impl_->uView.Reset(); impl_->vView.Reset();
-        impl_->yTexture.Reset(); impl_->uTexture.Reset(); impl_->vTexture.Reset();
-        // Keep the three texture COM references in renderer-owned members.
-        for (int i = 0; i < 3; ++i) {
-            D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = dims[i][0]; desc.Height = dims[i][1];
-            desc.MipLevels = 1; desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_R8_UNORM;
-            desc.SampleDesc.Count = 1;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            desc.CPUAccessFlags = 0;
-            // Create into local ComPtr instances first. This avoids leaving a member
-            // ComPtr partially initialized if the driver/API reports success without
-            // returning a usable interface, and lets us validate each returned pointer.
-            ComPtr<ID3D11Texture2D> createdTexture;
-            const HRESULT textureHr = impl_->device->CreateTexture2D(
-                &desc, nullptr, createdTexture.GetAddressOf());
-            if (FAILED(textureHr) || !createdTexture) {
-                error = L"D3D11映像テクスチャを作成できません。";
-                return false;
-            }
-
-            ComPtr<ID3D11ShaderResourceView> createdView;
-            const HRESULT viewHr = impl_->device->CreateShaderResourceView(
-                createdTexture.Get(), nullptr, createdView.GetAddressOf());
-            if (FAILED(viewHr) || !createdView) {
-                error = L"D3D11映像テクスチャ表示用ビューを作成できません。";
-                return false;
-            }
-
-            // Copy the COM references into the renderer-owned members. WRL's
-            // copy assignment performs AddRef and avoids ownership-transfer ambiguity.
-            ComPtr<ID3D11Texture2D>& textureSlot =
-                (i == 0) ? impl_->yTexture : (i == 1) ? impl_->uTexture : impl_->vTexture;
-            ComPtr<ID3D11ShaderResourceView>& viewSlot =
-                (i == 0) ? impl_->yView : (i == 1) ? impl_->uView : impl_->vView;
-            textureSlot = createdTexture;
-            viewSlot = createdView;
-            if (!textureSlot.Get() || !viewSlot.Get()) {
-                error = L"D3D11映像テクスチャを保持できません。";
-                return false;
-            }
-        }
-        impl_->frameWidth = frame.width;
-        impl_->frameHeight = frame.height;
-    }
-
-    if (!impl_->context || !impl_->device) {
-        error = L"D3D11描画コンテキストが利用できません。";
-        return false;
-    }
-    for (int i = 0; i < 3; ++i) {
-        const wchar_t* planeName = i == 0 ? L"Y" : (i == 1 ? L"U" : L"V");
-        ID3D11Texture2D* texture =
-            (i == 0) ? impl_->yTexture.Get() :
-            (i == 1) ? impl_->uTexture.Get() : impl_->vTexture.Get();
-        if (!texture || !frame.planes[i] ||
-            frame.strides[i] < static_cast<int>(dims[i][0])) {
-            error = L"D3D11テクスチャまたは映像プレーンの状態が不正です。";
-            return false;
-        }
-        const UINT rowPitch = static_cast<UINT>(frame.strides[i]);
-        wchar_t detail[512]{};
-        const DWORD exceptionCode = TryUpdateSubresource(
-            impl_->context.Get(), texture, frame.planes[i], rowPitch, 0);
-        if (exceptionCode != ERROR_SUCCESS) {
-            swprintf_s(detail, _countof(detail),
-                L"ERROR: UpdateSubresource raised SEH exception 0x%08lX on %s plane",
-                exceptionCode, planeName);
-            RendererDiagnostic(detail);
-            error = L"D3D11への映像データ転送中に内部エラーが発生しました。";
-            return false;
-        }
-    }
-
-    if (impl_->nv12Frame) {
-        impl_->activeNv12YView.Reset();
-        impl_->activeNv12UvView.Reset();
-        impl_->retainedNv12YView.Reset();
-        impl_->retainedNv12UvView.Reset();
-        impl_->retainedNv12Texture.Reset();
-        for (auto& entry : impl_->nv12ViewCache) {
-            entry.yView.Reset();
-            entry.uvView.Reset();
-            entry.texture.Reset();
-            entry.textureDesc = {};
-            entry.arraySlice = 0;
-        }
-        impl_->nextNv12CacheEntry = 0;
-    }
-    impl_->nv12Frame = false;
-    const float constants[8] = {
-        frame.fullRange ? 1.0f : 0.0f, frame.bt709 ? 1.0f : 0.0f, 0.0f, 0.0f,
-        1.0f, 1.0f, 0.0f, 0.0f
+        static_cast<float>(height) / textureDesc.Height
     };
     impl_->UpdateColorConstants(constants);
     RenderLocked();
@@ -531,12 +346,9 @@ void VideoRenderer::ReleaseFrameResources()
     std::lock_guard<std::recursive_mutex> lock(impl_->d3dMutex);
     if (!impl_->initialized) return;
     if (impl_->context) {
-        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-        impl_->context->PSSetShaderResources(0, 6, nullResources);
+        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr };
+        impl_->context->PSSetShaderResources(0, 2, nullResources);
     }
-    impl_->yView.Reset();
-    impl_->uView.Reset();
-    impl_->vView.Reset();
     impl_->activeNv12YView.Reset();
     impl_->activeNv12UvView.Reset();
     impl_->retainedNv12YView.Reset();
@@ -549,10 +361,6 @@ void VideoRenderer::ReleaseFrameResources()
         entry.textureDesc = {};
         entry.arraySlice = 0;
     }
-    impl_->nv12Frame = false;
-    impl_->yTexture.Reset();
-    impl_->uTexture.Reset();
-    impl_->vTexture.Reset();
     impl_->frameWidth = 0;
     impl_->frameHeight = 0;
     RenderLocked();
@@ -670,7 +478,7 @@ void VideoRenderer::RenderLocked()
     impl_->context->OMSetRenderTargets(1, impl_->renderTarget.GetAddressOf(), nullptr);
     impl_->context->ClearRenderTargetView(impl_->renderTarget.Get(), clear);
 
-    if ((impl_->nv12Frame ? impl_->activeNv12YView.Get() != nullptr : impl_->yView.Get() != nullptr) &&
+    if (impl_->activeNv12YView && impl_->activeNv12UvView &&
         impl_->frameWidth > 0 && impl_->frameHeight > 0) {
         const float sourceAspect = static_cast<float>(impl_->frameWidth) / impl_->frameHeight;
         const float targetAspect = width / height;
@@ -689,19 +497,14 @@ void VideoRenderer::RenderLocked()
         impl_->context->VSSetShader(impl_->vertexShader.Get(), nullptr, 0);
         impl_->context->PSSetShader(impl_->pixelShader.Get(), nullptr, 0);
         ID3D11ShaderResourceView* resources[] = {
-            impl_->nv12Frame ? nullptr : impl_->yView.Get(),
-            impl_->nv12Frame ? nullptr : impl_->uView.Get(),
-            impl_->nv12Frame ? nullptr : impl_->vView.Get(),
-            nullptr,
-            impl_->nv12Frame ? impl_->activeNv12YView.Get() : nullptr,
-            impl_->nv12Frame ? impl_->activeNv12UvView.Get() : nullptr
+            impl_->activeNv12YView.Get(), impl_->activeNv12UvView.Get()
         };
-        impl_->context->PSSetShaderResources(0, 6, resources);
+        impl_->context->PSSetShaderResources(0, 2, resources);
         impl_->context->PSSetSamplers(0, 1, impl_->sampler.GetAddressOf());
         impl_->context->PSSetConstantBuffers(0, 1, impl_->colorBuffer.GetAddressOf());
         impl_->context->Draw(3, 0);
-        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-        impl_->context->PSSetShaderResources(0, 6, nullResources);
+        ID3D11ShaderResourceView* nullResources[] = { nullptr, nullptr };
+        impl_->context->PSSetShaderResources(0, 2, nullResources);
     }
     impl_->swapChain->Present(1, 0);
 }
@@ -712,7 +515,7 @@ ID3D11Device* VideoRenderer::D3D11Device() const noexcept
 
 bool VideoRenderer::D3D11VideoSupportEnabled() const noexcept
 {
-    return impl_->videoSupportEnabled;
+    return impl_->initialized && impl_->videoSupportEnabled;
 }
 
 std::recursive_mutex& VideoRenderer::D3D11Mutex() noexcept
