@@ -198,7 +198,7 @@ namespace
                 return true;
             };
 
-            if (IsValidSharedD3D11Frame(frame.frame.get())) {
+            if (IsValidSharedD3D11Frame(frame.frame)) {
                 return retainDecodedFrame();
             }
 
